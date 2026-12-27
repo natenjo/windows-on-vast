@@ -4,6 +4,7 @@ from datetime import datetime
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
@@ -44,7 +45,7 @@ def write(path, data):
 
 
 def init():
-    global state
+    global active_instance, active_started, active_run, state
     os.umask(0o077)
     g.PRIVATE.mkdir(mode=0o700, exist_ok=True)
     g.cfg = read(g.ROOT / "config.example.json") | read(g.CONFIG)
@@ -57,6 +58,17 @@ def init():
             last = events[-1] if events else {}
             state = {"stage": "error", "message": last.get("message", f"Deployment {instance} failed."),
                      "since": last.get("time"), "events": events, "instance": instance}
+        elif record and record.get("status") == "booked" and job.get("existing"):
+            events = record.get("events", [])
+            last = events[-1] if events else {}
+            if last.get("stage") == "working" and str(last.get("message", "")).startswith("Waiting for instance "):
+                # Safe resume point: no host-key approval has happened and no disk operation started.
+                active_instance = int(instance)
+                active_started = record.get("run_started") or record.get("started")
+                active_run = int(record.get("run_number", 1))
+                state = {"stage": "working", "message": last["message"], "since": last.get("time"),
+                         "events": events, "instance": int(instance)}
+                threading.Thread(target=deploy, args=(job,), daemon=True).start()
 
 
 @app.before_request
@@ -138,6 +150,15 @@ def instance_summary(item):
             "storage_cost", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total",
             "inet_down", "inet_up", "public_ipaddr", "ports", "label", "image_uuid", "geolocation")
     return {key: item.get(key) for key in keys}
+
+
+def ssh_tool(name):
+    """Use the SSH companion binary next to the selected ssh.exe, avoiding stale PATH copies."""
+    ssh = shutil.which("ssh")
+    if not ssh:
+        return shutil.which(name)
+    sibling = str(Path(ssh).parent / (name + ".exe"))
+    return sibling if os.path.isfile(sibling) else shutil.which(name)
 
 
 def quote(row):
@@ -273,7 +294,7 @@ def find_guest(job):
 
 def capture_host_key(host, port, path):
     """Capture the fresh guest's key even if Windows ssh-keyscan cannot agree on KEX."""
-    scan = sp.run(["ssh-keyscan", "-T", "6", "-p", str(port), "-t", "ed25519", host],
+    scan = sp.run([ssh_tool("ssh-keyscan"), "-T", "6", "-p", str(port), "-t", "ed25519", host],
                   capture_output=True, timeout=15)
     if scan.stdout.strip():
         path.write_bytes(scan.stdout)
@@ -283,7 +304,7 @@ def capture_host_key(host, port, path):
         # Disable all authentication; this only records the host key and cannot log in.
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         result = sp.run([
-            "ssh", "-oBatchMode=yes", "-oConnectTimeout=6",
+            ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=6",
             "-oUserKnownHostsFile=" + str(path), "-oGlobalKnownHostsFile=NUL",
             "-oStrictHostKeyChecking=accept-new", "-oPreferredAuthentications=none",
             "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
@@ -297,7 +318,7 @@ def capture_host_key(host, port, path):
             if "no matching key exchange method" in diagnostic.lower():
                 raise ValueError("No compatible SSH key-exchange method was negotiated.")
             return
-    keys = sp.run(["ssh-keygen", "-lf", str(path)], capture_output=True, text=True, timeout=10)
+    keys = sp.run([ssh_tool("ssh-keygen"), "-lf", str(path)], capture_output=True, text=True, timeout=10)
     if keys.returncode:
         raise ValueError("The SSH host key could not be parsed.")
     fingerprints = keys.stdout.splitlines()
@@ -373,7 +394,7 @@ def deploy(job):
         target = "existing VM" if job.get("existing") else "fresh VM"
         progress(f"Verify the Linux SSH key for {host}:{port} before erasing the system disk on this {target}: {fingerprint}",
                  "verify", fingerprint=fingerprint)
-        if not approval.wait(1800):
+        if not approval.wait(7200):
             raise TimeoutError("SSH key confirmation timed out.")
         network_note = (f"Vast mapped UDP 41641 to public port {udp_host_port}." if udp_host_port
                         else "Vast did not report the requested UDP mapping; Tailscale may use DERP.")
@@ -414,7 +435,7 @@ def rent(data):
     changed = [key for key in fixed if current.get(key) != selected.get(key)]
     if changed:
         raise ValueError(f"Offer {selected['id']} changed since search ({', '.join(changed)}). Search again.")
-    if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
+    if not all(ssh_tool(tool) for tool in ("ssh-keyscan", "ssh-keygen")) or not all(shutil.which(tool) for tool in ("ssh", "scp")):
         raise ValueError("Install OpenSSH first.")
     if data["pair"] and not shutil.which(g.cfg["moonlight"]):
         raise ValueError("Set the Moonlight executable path in private/config.json.")
@@ -508,7 +529,7 @@ def reuse_instance(data):
     ssh_ports = ports.get("22/tcp") or []
     if not ssh_ports or not current.get("public_ipaddr"):
         raise ValueError("This KVM instance has no directly mapped SSH port. Add a TCP 22 mapping in Vast first.")
-    if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
+    if not all(ssh_tool(tool) for tool in ("ssh-keyscan", "ssh-keygen")) or not all(shutil.which(tool) for tool in ("ssh", "scp")):
         raise ValueError("Install OpenSSH first.")
     if data.get("pair") and not shutil.which(g.cfg["moonlight"]):
         raise ValueError("Set the Moonlight executable path in private/config.json.")
