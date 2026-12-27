@@ -474,8 +474,18 @@ def linux_command(host, port, known_hosts, script, timeout=60, check=True):
     remote = [ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=12",
               "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + known_hosts.as_posix(),
               "-p", str(port), "root@" + host, "bash -s"]
-    return sp.run(remote, input=script, text=True, capture_output=True,
-                  timeout=timeout, check=check)
+    # Sending text through a Windows text-mode pipe translates LF to CRLF.
+    # bash then passes the trailing CR as part of the last command argument.
+    result = sp.run(remote, input=script.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"),
+                    capture_output=True, timeout=timeout, check=False)
+    completed = sp.CompletedProcess(
+        result.args, result.returncode,
+        result.stdout.decode("utf-8", errors="replace"),
+        result.stderr.decode("utf-8", errors="replace"))
+    if check and completed.returncode:
+        raise sp.CalledProcessError(completed.returncode, remote,
+                                    output=completed.stdout, stderr=completed.stderr)
+    return completed
 
 
 def linux_cpu_topology(host, port, known_hosts):
@@ -609,6 +619,33 @@ def configure(job):
              "Use option 5 in gaming.py to stream.", "done")
 
 
+def error_details(error):
+    def as_text(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return str(value or "")
+
+    if isinstance(error, sp.CalledProcessError):
+        parts = [f"exit code {error.returncode}"]
+        stdout = as_text(error.stdout or error.output).strip()
+        stderr = as_text(error.stderr).strip()
+        if stderr:
+            parts.append("stderr: " + stderr[-1800:])
+        if stdout:
+            parts.append("stdout: " + stdout[-1200:])
+        return " | ".join(parts)
+    if isinstance(error, sp.TimeoutExpired):
+        parts = [f"timed out after {error.timeout} seconds"]
+        stderr = as_text(error.stderr).strip()
+        stdout = as_text(error.stdout or error.output).strip()
+        if stderr:
+            parts.append("stderr: " + stderr[-1200:])
+        if stdout:
+            parts.append("stdout: " + stdout[-800:])
+        return " | ".join(parts)
+    return str(error)
+
+
 def deploy(job):
     try:
         progress(f"Waiting for instance {job['id']} and SSH.")
@@ -641,11 +678,11 @@ def deploy(job):
     except Exception as exc:
         pref.update(job["id"], status="error", finished=pref.now())
         # Process arguments and guest output may contain private information.
-        detail = str(exc)
+        detail = error_details(exc)
         for secret in (g.cfg.get("vast_api_key", ""), read(storage_path).get("Password", "")):
             if secret:
                 detail = detail.replace(secret, "[redacted]")
-        detail = detail.replace("\r", " ").replace("\n", " ")[:240]
+        detail = detail.replace("\r", " ").replace("\n", " | ")[:3500]
         progress(f"{state['message']} — {type(exc).__name__}: {detail}. Check instance {job['id']} "
                  "in Vast. Charges continue. Do not book again.", "error")
 
