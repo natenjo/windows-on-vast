@@ -22,9 +22,11 @@ token = secrets.token_urlsafe(32)
 lock = threading.Lock()
 storage_path = g.PRIVATE / "storage.json"
 job_path = g.PRIVATE / "deployment.json"
+offer_comments_path = g.PRIVATE / "offer-comments.json"
 catalog = {}
 revision = None
-state = {"stage": "idle", "message": ""}
+state = {"stage": "idle", "message": "", "since": None, "events": []}
+active_instance = None
 root = "http://127.0.0.1:8765"
 
 
@@ -79,8 +81,24 @@ def vast(method, url, **kwargs):
     r = requests.request(method, "https://console.vast.ai/api/v0/" + url,
                          headers={"Authorization": "Bearer " + g.cfg["vast_api_key"]},
                          allow_redirects=False, timeout=30, **kwargs)
-    r.raise_for_status()
-    return r.json()
+    try:
+        result = r.json()
+    except ValueError:
+        result = None
+    if not r.ok:
+        detail = None
+        if isinstance(result, dict):
+            detail = result.get("msg") or result.get("error") or result.get("message") or result.get("detail")
+            if isinstance(detail, dict):
+                detail = detail.get("message") or detail.get("error")
+        detail = str(detail or r.reason or "request rejected")
+        if g.cfg["vast_api_key"]:
+            detail = detail.replace(g.cfg["vast_api_key"], "[redacted]")
+        detail = detail[:300]
+        raise ValueError(f"Vast API returned HTTP {r.status_code}: {detail}")
+    if result is None:
+        raise ValueError("Vast API returned a response that was not valid JSON.")
+    return result
 
 
 def quote(row):
@@ -100,7 +118,33 @@ def check_offer(row):
 
 def progress(message, stage="working", **extra):
     global state
-    state = dict(stage=stage, message=message, **extra)
+    timestamp = pref.now()
+    events = [*state.get("events", []), {"time": timestamp, "stage": stage, "message": message}]
+    state = dict(stage=stage, message=message, since=timestamp, events=events, **extra)
+    if active_instance is not None:
+        pref.update(active_instance, events=events)
+
+
+def offer_comments_for(row):
+    data = read(offer_comments_path)
+    comments = data.get("comments", [])
+    changed = False
+    for comment in comments:
+        if str(comment.get("offer_id")) == str(row.get("id")):
+            for key in ("machine_id", "host_id"):
+                if comment.get(key) is None and row.get(key) is not None:
+                    comment[key] = row[key]
+                    changed = True
+    if changed:
+        write(offer_comments_path, data)
+
+    def same(comment, key):
+        return (comment.get(key) is not None and row.get(key) is not None and
+                str(comment[key]) == str(row[key]))
+
+    return [comment for comment in comments if
+            str(comment.get("offer_id")) == str(row.get("id")) or
+            same(comment, "machine_id") or same(comment, "host_id")]
 
 
 def wait_for(probe, minutes):
@@ -223,6 +267,7 @@ approval = threading.Event()
 
 
 def rent(data):
+    global active_instance, state
     if data.get("revision") != revision:
         raise ValueError("Search again before booking.")
     selected = catalog.get(int(data["id"]))
@@ -232,8 +277,13 @@ def rent(data):
     # Live throughput and free capacity fluctuate. Recheck minima and exact charges.
     fixed = ("machine_id", "host_id", "gpu_name", "cpu_name", "geolocation", "dph_base",
              "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")
-    if not current or not check_offer(current) or any(current.get(k) != selected[k] for k in fixed):
-        raise ValueError("Offer changed or unavailable. Search again.")
+    if not current:
+        raise ValueError(f"Offer {selected['id']} is no longer listed as rentable. Search again.")
+    if not check_offer(current):
+        raise ValueError(f"Offer {selected['id']} no longer meets the selected requirements. Search again.")
+    changed = [key for key in fixed if current.get(key) != selected.get(key)]
+    if changed:
+        raise ValueError(f"Offer {selected['id']} changed since search ({', '.join(changed)}). Search again.")
     if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
         raise ValueError("Install OpenSSH first.")
     if data["pair"] and not shutil.which(g.cfg["moonlight"]):
@@ -255,14 +305,20 @@ def rent(data):
                                  Vhdx=data["path"], MountVhdx=data["vhdx"]))
     # Consume the selection before the network call. Never retry a paid PUT.
     catalog.clear()
+    active_instance = None
+    state = {"stage": "idle", "message": "", "since": None, "events": []}
     payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal",
                    runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
                    template_hash_id="bd5df81513efccd9b0751c72326acb9b",
                    env={"-p 41641:41641/udp": "1"})
-    progress("Booking requested. Verify your Vast account before any retry.", "error")
+    progress("Submitting the rental request. Do not retry until Vast confirms the result.")
     result = vast("PUT", f"asks/{selected['id']}/", json=payload)
     if not result.get("success") or not result.get("new_contract"):
-        raise ValueError("Booking not confirmed. Check Vast before retrying.")
+        detail = result.get("msg") or result.get("error") or result.get("message") or "Vast did not confirm the reservation."
+        if isinstance(detail, dict):
+            detail = detail.get("message") or detail.get("error") or "Vast did not confirm the reservation."
+        detail = str(detail).replace(g.cfg["vast_api_key"], "[redacted]")[:300]
+        raise ValueError(f"Vast declined offer {selected['id']}: {detail}")
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
                smb=data["smb"], pair=data["pair"])
     if g.CONFIG.exists():
@@ -271,6 +327,7 @@ def rent(data):
     pref.update(job["id"], started=pref.now(), hardware=selected, disk=g.cfg["disk"],
                 status="booked", comment=data.get("comment", "")[:2000],
                 timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
+    active_instance = job["id"]
     progress(f"Booked instance {job['id']}.")
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
     return state
@@ -316,7 +373,8 @@ def api(action):
                     g.cfg[key] = value
                 rows = g.offers(g.cfg)
                 g.save()
-                catalog.update({r["id"]:quote(r) for r in rows if check_offer(r)})
+                catalog.update({r["id"]:quote(r) | {"private_comments":offer_comments_for(r)}
+                                for r in rows if check_offer(r)})
                 revision = secrets.token_hex(12)
                 history = pref.records()
                 return {"key_preview":(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"),
@@ -326,8 +384,14 @@ def api(action):
                 return rent(data)
             abort(404)
         except requests.RequestException:
-            return {"error":"Vast API error. Check access and the instance list before retrying."}, 400
+            if action == "rent" and state["stage"] == "working" and active_instance is None:
+                message = "Vast did not return a rental confirmation. Check the instance list before retrying."
+                progress(message, "error")
+                return {"error":message}, 504
+            return {"error":"Vast API request failed. Check access and try again."}, 400
         except (ValueError, KeyError, OSError) as exc:
+            if action == "rent" and state["stage"] == "working" and active_instance is None:
+                progress(f"Rental was not confirmed: {exc}", "error")
             return {"error":str(exc)}, 400
 
 

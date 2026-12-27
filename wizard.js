@@ -91,10 +91,12 @@ function render(){
     const hostHistory = entries.filter(h => o.host_id != null && h.hardware?.host_id != null && String(h.hardware.host_id) === String(o.host_id));
     const related = [...new Map([...machineHistory,...hostHistory].map(h=>[h.instance,h])).values()];
     const badge = machineHistory.length ? `Same machine · ${machineHistory.length}` : hostHistory.length ? `Same host · ${hostHistory.length}` : "New";
-    const comments = related.filter(h=>h.comment).map(h=>{
+    const historyComments = related.filter(h=>h.comment).map(h=>{
       const hardware=h.hardware||{};
       return `Machine ${hardware.machine_id ?? "?"} / Host ${hardware.host_id ?? "?"}: ${h.comment}`;
-    }).join("\n");
+    });
+    const offerComments = (o.private_comments||[]).map(h=>`Offer ${h.offer_id}: ${h.comment}`);
+    const comments = [...historyComments,...offerComments].join("\n");
     const card = document.createElement("article");
     card.className = "offer";
     const head = document.createElement("div");
@@ -157,6 +159,15 @@ async function poll(){
   $("progress").hidden = false;
   const s = await api("status");
   $("message").textContent = s.message;
+  $("stepSince").textContent = s.since ? "This step started: " + new Date(s.since).toLocaleString() : "";
+  const steps=$("events");
+  steps.replaceChildren();
+  for(const event of s.events||[]){
+    const item=document.createElement("li");
+    const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
+    item.textContent=`${time} · ${event.message}`;
+    steps.append(item);
+  }
   $("login").hidden = !s.link;
   if(s.link) $("login").href = s.link;
   fingerprint = s.fingerprint;
@@ -185,6 +196,13 @@ function historyList(list){
     info.textContent = ["Instance "+h.instance, o.geolocation, o.cpu_name, o.cpu_cores_effective+" advertised vCPUs",
       o.gpu_ram+" MB VRAM", h.disk+" GB disk", o.disk_name, h.timezone, h.keyboard,
       h.windows ? "Windows: "+h.windows.NumberOfLogicalProcessors+" logical CPUs, "+h.windows.NumberOfProcessors+" sockets, "+(h.windows.TotalPhysicalMemory/2**30).toFixed(1)+" GiB RAM" : ""].filter(Boolean).join(" · ");
+    const steps=document.createElement("ol"); steps.className="events";
+    for(const event of h.events||[]){
+      const item=document.createElement("li");
+      const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
+      item.textContent=`${time} · ${event.message}`;
+      steps.append(item);
+    }
     const note=document.createElement("textarea");
     note.value=h.comment; note.maxLength=2000; note.placeholder="Private comment";
     const button=document.createElement("button");
@@ -196,7 +214,7 @@ function historyList(list){
       render();
     };
     note.oninput=()=>button.textContent="Save comment";
-    box.append(title,info,note,button);
+    box.append(title,info,steps,note,button);
     $("entries").append(box);
   }
 }

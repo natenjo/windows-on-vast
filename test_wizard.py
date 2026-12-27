@@ -16,7 +16,9 @@ class BookingTests(unittest.TestCase):
         self.enterContext(patch.multiple(w.g, PRIVATE=home, CONFIG=home/"config.json",
                                          cfg=cfg, create=True))
         self.enterContext(patch.multiple(w, storage_path=home/"storage.json",
-                                         job_path=home/"job.json", catalog={}, state={"stage":"idle"}))
+                                         offer_comments_path=home/"offer-comments.json",
+                                         job_path=home/"job.json", catalog={}, active_instance=None,
+                                         state={"stage":"idle","message":"","events":[]}))
         self.enterContext(patch.object(w.shutil, "which", return_value="test"))
         self.book = self.enterContext(patch.object(w, "vast", return_value={"success":True,"new_contract":45}))
         self.enterContext(patch.object(w.threading, "Thread"))
@@ -40,6 +42,18 @@ class BookingTests(unittest.TestCase):
         self.assertEqual(self.book.call_args.kwargs["json"]["disk"], 100)
         self.assertEqual(self.book.call_args.kwargs["json"]["env"], {"-p 41641:41641/udp": "1"})
         self.assertEqual(w.read(w.job_path)["id"], 45)
+        self.assertTrue(w.read(w.g.PRIVATE/"history"/"45.json")["events"])
+
+    def test_offer_comment_is_bound_to_machine_and_host(self):
+        w.write(w.offer_comments_path, {"comments":[{
+            "offer_id":67903871,"machine_id":None,"host_id":None,
+            "created":"2026-12-27T13:40:00+00:00","comment":"Repeated rental rejection; likely offer/host availability issue, not confirmed."
+        }]})
+        row = {"id":67903871,"machine_id":456,"host_id":789}
+        self.assertEqual(w.offer_comments_for(row)[0]["comment"].startswith("Repeated rental"), True)
+        saved = w.read(w.offer_comments_path)["comments"][0]
+        self.assertEqual((saved["machine_id"],saved["host_id"]),(456,789))
+        self.assertEqual(w.offer_comments_for({"id":999,"machine_id":123,"host_id":789})[0]["offer_id"],67903871)
 
     def test_price_and_confirmation(self):
         self.assertEqual(self.post("rent", self.data | {"confirmation":""}).status_code, 400)

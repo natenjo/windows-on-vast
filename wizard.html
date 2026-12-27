@@ -31,6 +31,7 @@ button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#2
 .comment{border-top:1px solid var(--line);margin-top:7px;padding-top:5px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .comment b{color:var(--mint);margin-right:5px}.pager{display:flex;justify-content:center;align-items:center;gap:14px;padding-top:8px}
 .pager button{margin:0}details{margin:7px 0;padding:8px 10px;background:var(--panel);border-radius:8px}summary{cursor:pointer}
+.events{margin:7px 0;padding-left:22px;font-size:12px;color:var(--muted)}.events li{margin:3px 0}.step-since{font-size:12px;color:var(--muted);margin:5px 0}
 #error{color:#ffb5a6;position:sticky;top:0;background:var(--bg);z-index:2;margin:0}
 a,strong{color:var(--mint)}#summary,#message{padding:12px;background:#1a2934;border-radius:8px;overflow-wrap:anywhere}
 #notice{color:#ffc585;margin:4px 0}fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
@@ -76,7 +77,7 @@ a,strong{color:var(--mint)}#summary,#message{padding:12px;background:#1a2934;bor
 <h2>03 &nbsp; Review and rent</h2><p>Starts a paid rental. Windows Setup erases the new guest's Linux disk after SSH key approval. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.</p>
 <label id="confirmLabel"></label><input id="confirmation" autocomplete="off"><button id="rent">Rent and set up Windows</button>
 </section>
-<section id="progress" hidden><h2>Deployment</h2><p id="message"></p><a id="login" target="_blank" rel="noreferrer" hidden>Sign in to Tailscale</a><button id="approve" hidden>I verified the key · Erase Linux and install Windows</button></section>
+<section id="progress" hidden><h2>Deployment</h2><p id="message"></p><p id="stepSince" class="step-since"></p><ol id="events" class="events"></ol><a id="login" target="_blank" rel="noreferrer" hidden>Sign in to Tailscale</a><button id="approve" hidden>I verified the key · Erase Linux and install Windows</button></section>
 </main>
 <script src="/wizard.js"></script>
 </body>
