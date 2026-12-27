@@ -172,9 +172,13 @@ function render(){
     });
     const offerComments = (o.private_comments||[]).map(h=>{
       const when=h.observed_at ? ` · ${new Date(h.observed_at).toLocaleString()}` : "";
-      const scope=h.source==="linux-preflight" ? `Host ${h.host_id} · Linux preflight${when}` :
-        h.offer_id!=null ? `Offer ${h.offer_id}` : h.machine_id!=null ? `Machine ${h.machine_id}` : `Host ${h.host_id??"?"}`;
-      const reference={source:h.source};
+      const source=h.source||"user-offer";
+      const ids=[];
+      for(const field of ["offer_id","machine_id","host_id"]){if(h[field]!=null)ids.push(`${field.replace("_id","").replace(/^./,c=>c.toUpperCase())} ${h[field]}`);}
+      const sourceLabel=source.split("-").map(part=>part.charAt(0).toUpperCase()+part.slice(1)).join(" ");
+      const scope=source==="linux-preflight" ? `Host ${h.host_id} · Linux preflight${when}` :
+        source==="user-offer" ? `Offer ${h.offer_id}` : `${sourceLabel}${ids.length?` · ${ids.join(" · ")}`:""}${when}`;
+      const reference={source};
       for(const field of ["offer_id","machine_id","host_id","instance_id","run"]){
         if(h[field]!=null) reference[field]=h[field];
       }
@@ -235,28 +239,31 @@ function render(){
         const item=document.createElement("section"); item.className="comment-entry";
         const scope=document.createElement("strong"); scope.className="comment-scope"; scope.textContent=previous.scope;
         const body=document.createElement("p"); body.className="comment-body"; body.textContent=previous.comment;
-        const edit=document.createElement("details"); edit.className="comment-editor";
-        const editSummary=document.createElement("summary"); editSummary.textContent="Edit previous comment";
-        const editInput=document.createElement("textarea"); editInput.maxLength=10000; editInput.value=previous.comment;
-        editInput.placeholder="Edit this saved comment";
-        const savePrevious=document.createElement("button"); savePrevious.type="button"; savePrevious.textContent="Save comment";
-        savePrevious.onclick=async()=>{
-          savePrevious.disabled=true;
-          try{
-            if(previous.kind==="history"){
-              const result=await api("comment",{instance:previous.instance,comment:editInput.value});
-              entries=result.history||entries;
-            }else{
-              const result=await api("edit-previous-comment",{id:o.id,revision,reference:previous.reference,comment:editInput.value});
-              o.private_comments=result.private_comments||[];
-            }
-            render();
-          }catch(error){
-            $("error").textContent=error?.message||String(error);
-          }finally{savePrevious.disabled=false;}
-        };
-        edit.append(editSummary,editInput,savePrevious);
-        item.append(scope,body,edit); commentList.append(item);
+        item.append(scope,body);
+        if(!(previous.kind==="offer"&&previous.reference?.source==="user-offer")){
+          const edit=document.createElement("details"); edit.className="comment-editor";
+          const editSummary=document.createElement("summary"); editSummary.textContent="Edit previous comment";
+          const editInput=document.createElement("textarea"); editInput.maxLength=10000; editInput.value=previous.comment;
+          editInput.placeholder="Edit this saved comment";
+          const savePrevious=document.createElement("button"); savePrevious.type="button"; savePrevious.textContent="Save comment";
+          savePrevious.onclick=async()=>{
+            savePrevious.disabled=true;
+            try{
+              if(previous.kind==="history"){
+                const result=await api("comment",{instance:previous.instance,comment:editInput.value});
+                entries=result.history||entries;
+              }else{
+                const result=await api("edit-previous-comment",{id:o.id,revision,reference:previous.reference,comment:editInput.value});
+                o.private_comments=result.private_comments||[];
+              }
+              render();
+            }catch(error){
+              $("error").textContent=error?.message||String(error);
+            }finally{savePrevious.disabled=false;}
+          };
+          edit.append(editSummary,editInput,savePrevious); item.append(edit);
+        }
+        commentList.append(item);
       }
       note.append(commentList);
     }
