@@ -1,24 +1,70 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Windows on Vast · Setup</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#10171e;color:#eef6fa;font:16px/1.5 system-ui}main{max-width:1220px;margin:auto;padding:5vh 4vw}header{color:#77e4c4;letter-spacing:.13em;font-weight:650;font-size:13px}h1{font-size:clamp(28px,4vw,48px);letter-spacing:-.04em;margin:16px 0}section{border-top:1px solid #354450;padding:20px 0}h2{font-size:22px;margin:0 0 16px}label,small,p{color:#bbcad5}label{display:block;font-size:14px}input,button{font:inherit;border:1px solid #425361;border-radius:7px;padding:11px;color:inherit;background:#182531}input:not([type=checkbox]){width:100%;margin:5px 0 12px}input[type=checkbox]{accent-color:#77e4c4;width:17px;height:17px;vertical-align:middle}button{cursor:pointer;background:#79ebca;color:#102220;font-weight:650;border:0;margin:6px 6px 6px 0}button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#263947;color:white}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px}.scroll{overflow:auto;max-height:54vh}table{width:100%;font-size:13px;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:9px;border-bottom:1px solid #31404b;white-space:nowrap}th{position:sticky;top:0;background:#223340}tr:hover{background:#1b2b35}#error{color:#ffb5a6;position:sticky;top:0;background:#10171e;z-index:2}a,strong{color:#79ebca}#summary,#message{padding:18px;background:#1a2934;border-radius:8px;overflow-wrap:anywhere}#notice{color:#ffc585}fieldset{border:0;padding:10px 0;margin:0}fieldset:disabled{opacity:.5}
-select,textarea{width:100%;font:inherit;color:inherit;background:#182531;padding:10px;border:1px solid #425361;border-radius:7px;margin:6px 0}
-details{margin:14px 0;padding:12px;background:#182531;border-radius:8px}summary{cursor:pointer}td.note{white-space:pre-wrap;min-width:170px;max-width:320px;overflow-wrap:anywhere}#rows tr td:nth-child(2){color:#79ebca}
+:root{color-scheme:dark;--bg:#10171e;--panel:#182531;--line:#354450;--muted:#bbcad5;--mint:#79ebca}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#eef6fa;font:15px/1.4 system-ui;overflow-x:hidden}
+main{max-width:1760px;margin:auto;padding:18px 3vw 24px}
+header{color:#77e4c4;letter-spacing:.13em;font-weight:650;font-size:12px}
+h1{font-size:clamp(28px,3vw,42px);letter-spacing:-.04em;margin:8px 0 12px}
+h2{font-size:19px;margin:0 0 10px}
+section{border-top:1px solid var(--line);padding:12px 0}
+label,small,p{color:var(--muted)}
+label{display:block;font-size:13px}
+input,button,select,textarea{font:inherit;border:1px solid #425361;border-radius:7px;padding:8px 10px;color:inherit;background:var(--panel)}
+input:not([type=checkbox]),select,textarea{width:100%;margin:4px 0 8px}
+input[type=checkbox]{accent-color:var(--mint);width:16px;height:16px;vertical-align:middle}
+button{cursor:pointer;background:var(--mint);color:#102220;font-weight:650;border:0;margin:4px 6px 4px 0}
+button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#263947;color:white}
+.grid{display:grid;grid-template-columns:repeat(6,minmax(110px,1fr));gap:10px}
+.topology{font-size:12px;margin:6px 0 8px}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.offer{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
+.offer-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.offer-head button{margin:0}.badge{color:var(--mint);font-size:12px}.ids{font-size:12px;color:var(--muted)}
+.specs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 12px;font-size:12px}
+.spec{min-width:0;overflow-wrap:anywhere;line-height:1.35}.spec b{color:#a8bac8;font-size:11px;font-weight:500;margin-right:4px}
+.comment{border-top:1px solid var(--line);margin-top:7px;padding-top:5px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.comment b{color:var(--mint);margin-right:5px}.pager{display:flex;justify-content:center;align-items:center;gap:14px;padding-top:8px}
+.pager button{margin:0}details{margin:7px 0;padding:8px 10px;background:var(--panel);border-radius:8px}summary{cursor:pointer}
+#error{color:#ffb5a6;position:sticky;top:0;background:var(--bg);z-index:2;margin:0}
+a,strong{color:var(--mint)}#summary,#message{padding:12px;background:#1a2934;border-radius:8px;overflow-wrap:anywhere}
+#notice{color:#ffc585;margin:4px 0}fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
+.criteria-summary{color:var(--muted);font-size:13px}.criteria-grid{margin-top:8px}
+@media(max-width:1050px){main{padding:14px 18px}.grid{grid-template-columns:repeat(3,minmax(110px,1fr))}}
+@media(max-width:720px){.cards{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(110px,1fr))}.specs{font-size:13px}}
 </style>
-<main><header>WINDOWS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
+</head>
+<body>
+<main>
+<header>WINDOWS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
 <h1>Set up a gaming PC</h1>
 <p id="error" role="alert"></p><p id="notice"></p>
-<details id="history"><summary>Deployment history � <span id="total"></span></summary><div id="entries"></div></details>
-<section id="search"><h2>01 &nbsp; Find a KVM machine</h2>
-<form id="filters"><label id="keyLabel">Vast.ai API key<input id="key" type="password" autocomplete="off"></label>
-<div class="grid" id="numbers"></div>
-<button>Search offers</button> <small>On-demand · Single GPU · No charges for search</small></form>
-<div id="results" hidden><label>Filter by country, CPU, GPU or offer ID<input id="filter" placeholder="e.g. Sweden or RTX 5080"></label>
+<details id="history"><summary>Deployment history · <span id="total"></span></summary><div id="entries"></div></details>
+<section id="search">
+<h2>01 &nbsp; Find a KVM machine</h2>
+<details id="criteria" open>
+<summary class="criteria-summary">Search and rental requirements</summary>
+<form id="filters">
+<label id="keyLabel">Vast.ai API key<input id="key" type="password" autocomplete="off" placeholder="Required for search and rental"></label>
+<div class="grid criteria-grid" id="numbers"></div>
+<button>Search offers</button> <small>On-demand · Single GPU · No charges for search</small>
+</form>
+</details>
+<div id="results" hidden>
+<label>Filter by country, CPU, GPU or offer ID<input id="filter" placeholder="e.g. Sweden or RTX 5080"></label>
 <p id="count"></p>
-<label><input id="showComments" type="checkbox"> Show private comments in offers</label>
-<div class="scroll"><table><thead><tr><th>Offer</th><th>Rental history</th><th>Machine / Host</th><th id="notesHead" hidden>Comments</th><th>Location</th><th>GPU / GB</th><th>CPU / vCPU</th><th>RAM GB</th><th>Disk max GB</th><th>↓ / ↑ Mbps</th><th>Reliability</th><th>VM/h</th><th>SSD/h</th><th>Total/h</th><th>In / Out per GB</th></tr></thead><tbody id="rows"></tbody></table></div></div></section>
-<section id="options" hidden><h2>02 &nbsp; Personalize your PC</h2><button class="alt" id="back">Change machine</button><p id="summary"></p>
+<p class="topology">CPU topology: Vast lists host vCPU count and the vCPUs allocated to this offer. Guest sockets, cores and threads are not disclosed before rental.</p>
+<div class="cards" id="rows"></div>
+<nav class="pager"><button class="alt" id="previous">Previous</button><span id="pageInfo"></span><button class="alt" id="next">Next</button></nav>
+</div>
+</section>
+<section id="options" hidden>
+<h2>02 &nbsp; Personalize your PC</h2><button class="alt" id="back">Change machine</button><p id="summary"></p>
 <div class="grid"><label>Time zone<select id="timezone"></select></label><label>Keyboard layout<select id="keyboard"></select></label></div>
 <button class="alt" id="defaults">Save regional defaults</button> <small id="saved"></small>
 <label>Private rental comment (optional)<textarea id="comment" maxlength="2000"></textarea></label>
@@ -28,6 +74,10 @@ details{margin:14px 0;padding:12px;background:#182531;border-radius:8px}summary{
 <small>Open the shortcut on Windows to connect. Never mount the same image on two PCs at once.</small></fieldset>
 <label><input type="checkbox" id="pair" checked> Pair Moonlight on this computer after Tailscale sign-in</label>
 <h2>03 &nbsp; Review and rent</h2><p>Starts a paid rental. Windows Setup erases the new guest's Linux disk after SSH key approval. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.</p>
-<label id="confirmLabel"></label><input id="confirmation" autocomplete="off"><button id="rent">Rent and set up Windows</button></section>
+<label id="confirmLabel"></label><input id="confirmation" autocomplete="off"><button id="rent">Rent and set up Windows</button>
+</section>
 <section id="progress" hidden><h2>Deployment</h2><p id="message"></p><a id="login" target="_blank" rel="noreferrer" hidden>Sign in to Tailscale</a><button id="approve" hidden>I verified the key · Erase Linux and install Windows</button></section>
-</main><script src="/wizard.js"></script></html>
+</main>
+<script src="/wizard.js"></script>
+</body>
+</html>

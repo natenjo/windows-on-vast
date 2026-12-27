@@ -11,7 +11,7 @@ import threading
 import time
 import webbrowser
 
-from flask import Flask, abort, request, send_file
+from flask import Flask, abort, request, Response
 import requests
 import gaming as g
 import preferences as pref
@@ -65,12 +65,14 @@ def headers(response):
 
 @app.get("/")
 def index():
-    return send_file(g.ROOT / "wizard.html")
+    return Response((g.ROOT / "wizard.html").read_text(encoding="utf-8"),
+                    content_type="text/html; charset=utf-8")
 
 
 @app.get("/wizard.js")
 def script():
-    return send_file(g.ROOT / "wizard.js", mimetype="text/javascript")
+    return Response((g.ROOT / "wizard.js").read_text(encoding="utf-8"),
+                    content_type="text/javascript; charset=utf-8")
 
 
 def vast(method, url, **kwargs):
@@ -83,14 +85,14 @@ def vast(method, url, **kwargs):
 
 def quote(row):
     return {key: row.get(key) for key in (
-        "id", "machine_id", "host_id", "disk_name", "num_gpus", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores_effective",
+        "id", "machine_id", "host_id", "disk_name", "num_gpus", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores", "cpu_cores_effective",
         "cpu_ram", "disk_space", "geolocation", "inet_down", "inet_up", "reliability",
         "dph_base", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")}
 
 
 def check_offer(row):
     c = g.cfg
-    return (row.get("vms_enabled") and row["num_gpus"] == 1 and
+    return (row.get("vms_enabled") and row["num_gpus"] == 1 and row.get("direct_port_count", 0) >= 2 and
             row["gpu_ram"] >= 1000*c["vram"] and row["cpu_ram"] >= 1000*c["ram"] and
             row["inet_down"] >= c["download"] and row["inet_up"] >= c["upload"] and
             row["cpu_cores_effective"] >= c["cores"] and row["disk_space"] >= c["disk"])
@@ -118,9 +120,12 @@ def find_guest(job):
     item = vast("GET", f"instances/{job['id']}/")["instances"]
     if int(item["machine_id"]) != job["machine"]:
         raise ValueError("Unexpected machine ID.")
-    ports = (item.get("ports") or {}).get("22/tcp")
+    all_ports = item.get("ports") or {}
+    ports = all_ports.get("22/tcp")
     if item["actual_status"] != "running" or not ports:
         return
+    udp = all_ports.get("41641/udp") or []
+    udp_host_port = int(udp[0]["HostPort"]) if udp else None
     host = str(ipaddress.IPv4Address(item["public_ipaddr"]))
     port = int(ports[0]["HostPort"])
     raw = sp.check_output(["ssh-keyscan", "-T", "6", "-p", str(port), "-t", "ed25519", host],
@@ -130,7 +135,7 @@ def find_guest(job):
     path = g.PRIVATE / f"linux-{job['id']}.hosts"
     path.write_bytes(raw)
     fingerprint = sp.check_output(["ssh-keygen", "-lf", str(path)], text=True).split()[1]
-    return host, port, path, fingerprint
+    return host, port, path, fingerprint, udp_host_port
 
 
 def windows_ready():
@@ -180,21 +185,30 @@ def configure(job):
     if job["pair"]:
         progress("Pairing the local Moonlight client with Sunshine.")
         g.pair(auto=True)
-    pref.update(job["id"], status="ready", finished=pref.now())
-    progress(f"Ready at {ip}. Windows login: private/login-{job['id']}.json. "
+    tail_route = None
+    tail_cli = shutil.which("tailscale")
+    if tail_cli:
+        result = sp.run([tail_cli, "ping", "--c", "3", "--until-direct=false", ip],
+                        capture_output=True, text=True, timeout=30)
+        tail_route = result.stdout.strip()[-1000:] or result.stderr.strip()[-1000:]
+    pref.update(job["id"], status="ready", finished=pref.now(), tailscale_route=tail_route)
+    progress(f"Ready at {ip}. Tailscale route: {tail_route or 'not checked'}. Windows login: private/login-{job['id']}.json. "
              "Use option 5 in gaming.py to stream.", "done")
 
 
 def deploy(job):
     try:
         progress(f"Waiting for instance {job['id']} and SSH.")
-        host, port, path, fingerprint = wait_for(lambda: find_guest(job), 20)
+        host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
+        pref.update(job["id"], udp_requested=True, udp_host_port=udp_host_port)
         approval.clear()
         progress(f"Verify the Linux SSH key for {host}:{port} before erasing this fresh VM: {fingerprint}",
                  "verify", fingerprint=fingerprint)
         if not approval.wait(1800):
             raise TimeoutError("SSH key confirmation timed out.")
-        progress("Preparing Windows on the new rental and pinning the Windows SSH key.")
+        network_note = (f"Vast mapped UDP 41641 to public port {udp_host_port}." if udp_host_port
+                        else "Vast did not report the requested UDP mapping; Tailscale may use DERP.")
+        progress(f"{network_note} Preparing Windows and pinning the Windows SSH key.")
         answers = iter([host, str(port), f"ERASE {host}:{port}", "y"])
         g.install(lambda _: next(answers), path)
         configure(job)
@@ -243,7 +257,8 @@ def rent(data):
     catalog.clear()
     payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal",
                    runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
-                   template_hash_id="bd5df81513efccd9b0751c72326acb9b")
+                   template_hash_id="bd5df81513efccd9b0751c72326acb9b",
+                   env={"-p 41641:41641/udp": "1"})
     progress("Booking requested. Verify your Vast account before any retry.", "error")
     result = vast("PUT", f"asks/{selected['id']}/", json=payload)
     if not result.get("success") or not result.get("new_contract"):
@@ -286,7 +301,7 @@ def api(action):
             if action == "init":
                 st = read(storage_path)
                 return dict(history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
-                            timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), fields={k:g.cfg[k] for k in g.FIELDS},
+                            timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
                             vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
@@ -304,7 +319,8 @@ def api(action):
                 catalog.update({r["id"]:quote(r) for r in rows if check_offer(r)})
                 revision = secrets.token_hex(12)
                 history = pref.records()
-                return {"rows":[row | {"matches":pref.matches(row, history)} for row in catalog.values()],
+                return {"key_preview":(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"),
+                        "rows":[row | {"matches":pref.matches(row, history)} for row in catalog.values()],
                         "history":history, "revision":revision}
             if action == "rent":
                 return rent(data)

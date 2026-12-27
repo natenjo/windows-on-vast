@@ -21,7 +21,7 @@ class BookingTests(unittest.TestCase):
         self.book = self.enterContext(patch.object(w, "vast", return_value={"success":True,"new_contract":45}))
         self.enterContext(patch.object(w.threading, "Thread"))
         self.row = dict(id=42, machine_id=123, num_gpus=1, vms_enabled=True, gpu_name="RTX 5080",
-                        gpu_ram=16384, cpu_ram=64000, cpu_cores_effective=12, disk_space=300,
+                        gpu_ram=16384, cpu_ram=64000, cpu_cores_effective=12, disk_space=300, direct_port_count=500,
                         inet_down=700, inet_up=300, dph_base=.2, storage_total_cost=.03,
                         dph_total=.23, inet_down_cost=0, inet_up_cost=.01, cpu_name="test", geolocation="SE")
         self.enterContext(patch.object(w.g, "offers", return_value=[self.row]))
@@ -38,6 +38,7 @@ class BookingTests(unittest.TestCase):
         self.post("rent", self.data)
         self.book.assert_called_once()
         self.assertEqual(self.book.call_args.kwargs["json"]["disk"], 100)
+        self.assertEqual(self.book.call_args.kwargs["json"]["env"], {"-p 41641:41641/udp": "1"})
         self.assertEqual(w.read(w.job_path)["id"], 45)
 
     def test_price_and_confirmation(self):
