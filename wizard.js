@@ -213,7 +213,7 @@ function render(){
     const ownRentals=o.host_account_rental_count==null ? "your rental count unavailable" :
       `your rentals: ${o.host_account_rental_count}`;
     const hostStats=document.createElement("p"); hostStats.className="host-stats";
-    hostStats.textContent=`Host activity: ${o.host_offer_count??0} matching offer${o.host_offer_count===1?"":"s"} in this API search · ${ownRentals} · total rentals across all Vast customers are not exposed by the API.`;
+    hostStats.textContent=`Host activity: ${o.host_offer_count??0} matching offer${o.host_offer_count===1?"":"s"} in this API search · ${ownRentals}.`;
     card.append(hostStats);
     const note=document.createElement("div"); note.className="comment";
     const noteLabel=document.createElement("b"); noteLabel.textContent="Previous comments:";
