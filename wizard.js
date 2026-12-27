@@ -164,15 +164,23 @@ function render(){
     const badge = machineHistory.length ? `Same machine · ${machineHistory.length}` : hostHistory.length ? `Same host · ${hostHistory.length}` : "New";
     const historyComments = related.filter(h=>h.comment).map(h=>{
       const hardware=h.hardware||{};
-      return `Machine ${hardware.machine_id ?? "?"} / Host ${hardware.host_id ?? "?"}: ${h.comment}`;
+      return {
+        kind:"history", instance:h.instance,
+        scope:`Machine ${hardware.machine_id ?? "?"} / Host ${hardware.host_id ?? "?"}`,
+        comment:h.comment
+      };
     });
     const offerComments = (o.private_comments||[]).map(h=>{
       const when=h.observed_at ? ` · ${new Date(h.observed_at).toLocaleString()}` : "";
       const scope=h.source==="linux-preflight" ? `Host ${h.host_id} · Linux preflight${when}` :
         h.offer_id!=null ? `Offer ${h.offer_id}` : h.machine_id!=null ? `Machine ${h.machine_id}` : `Host ${h.host_id??"?"}`;
-      return `${scope}: ${h.comment}`;
+      const reference={source:h.source};
+      for(const field of ["offer_id","machine_id","host_id","instance_id","run"]){
+        if(h[field]!=null) reference[field]=h[field];
+      }
+      return {kind:"offer",scope,reference,comment:h.manual_comment??h.comment??""};
     });
-    const comments = [...historyComments,...offerComments].join("\n");
+    const comments = [...historyComments,...offerComments];
     const card = document.createElement("article");
     card.className = "offer";
     const head = document.createElement("div");
@@ -187,7 +195,7 @@ function render(){
       $("actionDescription").textContent="Starts a paid rental. Before changing the disk, the wizard checks Linux CPU topology and Tailscale UDP readiness, then pins the first SSH host key automatically. Windows Setup erases the new guest's Linux disk. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.";
       $("rent").textContent="Rent and set up Windows";
       $("search").hidden = true; $("options").hidden = false;
-      $("summary").textContent = `Offer ${o.id} · Machine ${o.machine_id} · Host ${o.host_id} · ${o.geolocation} · ${o.gpu_name} · ${o.cpu_name} · ${o.cpu_cores_effective} advertised vCPU · guest CPU topology unknown · ${$("disk").value} GB · ${usd(o.dph_total)}/h total · UDP 41641 mapping requested`;
+      $("summary").textContent = `Offer ${o.id} · Machine ${o.machine_id} · Host ${o.host_id} · ${o.geolocation} · ${o.gpu_name} · ${o.cpu_name} · ${o.cpu_cores_effective} advertised vCPU · ${$("disk").value} GB · ${usd(o.dph_total)}/h total · UDP 41641 mapping requested`;
       scrollTo(0,0);
     };
     const label = document.createElement("span"); label.className="badge"; label.textContent=badge;
@@ -197,7 +205,7 @@ function render(){
     const values = [
       ["Location",o.geolocation], ["GPU / VRAM",`${o.gpu_name} · ${(o.gpu_ram/1000).toFixed(1)} GB`],
       ["CPU model",o.cpu_name], ["Host vCPU count",o.cpu_cores ?? "Unknown"],
-      ["Advertised vCPU",o.cpu_cores_effective], ["Guest CPU layout","Unknown before rental"],
+      ["Advertised vCPU",o.cpu_cores_effective],
       ["RAM",`${(o.cpu_ram/1000).toFixed(1)} GB`], ["Disk available",`${Math.floor(o.disk_space)} GB`],
       ["Network ↓ / ↑",`${Math.floor(o.inet_down)} / ${Math.floor(o.inet_up)} Mbps`],
       ["Reliability",`${(o.reliability*100).toFixed(1)}%`],
@@ -218,16 +226,49 @@ function render(){
     card.append(hostStats);
     const note=document.createElement("div"); note.className="comment";
     const noteLabel=document.createElement("b"); noteLabel.textContent="Previous comments:";
-    const noteText=document.createElement("span"); noteText.textContent=comments || "No comments for this machine or host.";
-    note.append(noteLabel,noteText); card.append(note);
-    const savedOfferNote=(o.private_comments||[]).find(h=>String(h.offer_id)===String(o.id)&&h.source!=="linux-preflight");
+    note.append(noteLabel);
+    if(!comments.length){
+      const empty=document.createElement("span"); empty.textContent="No comments for this machine or host."; note.append(empty);
+    }else{
+      const commentList=document.createElement("div"); commentList.className="comment-list";
+      for(const previous of comments){
+        const item=document.createElement("section"); item.className="comment-entry";
+        const scope=document.createElement("strong"); scope.className="comment-scope"; scope.textContent=previous.scope;
+        const body=document.createElement("p"); body.className="comment-body"; body.textContent=previous.comment;
+        const edit=document.createElement("details"); edit.className="comment-editor";
+        const editSummary=document.createElement("summary"); editSummary.textContent="Edit previous comment";
+        const editInput=document.createElement("textarea"); editInput.maxLength=10000; editInput.value=previous.comment;
+        editInput.placeholder="Edit this saved comment";
+        const savePrevious=document.createElement("button"); savePrevious.type="button"; savePrevious.textContent="Save comment";
+        savePrevious.onclick=async()=>{
+          savePrevious.disabled=true;
+          try{
+            if(previous.kind==="history"){
+              const result=await api("comment",{instance:previous.instance,comment:editInput.value});
+              entries=result.history||entries;
+            }else{
+              const result=await api("edit-previous-comment",{id:o.id,revision,reference:previous.reference,comment:editInput.value});
+              o.private_comments=result.private_comments||[];
+            }
+            render();
+          }catch(error){
+            $("error").textContent=error?.message||String(error);
+          }finally{savePrevious.disabled=false;}
+        };
+        edit.append(editSummary,editInput,savePrevious);
+        item.append(scope,body,edit); commentList.append(item);
+      }
+      note.append(commentList);
+    }
+    card.append(note);
+    const savedOfferNote=(o.private_comments||[]).find(h=>String(h.offer_id)===String(o.id)&&h.source==="user-offer");
     const editor=document.createElement("details");
     const editorSummary=document.createElement("summary");
     editorSummary.textContent=savedOfferNote ? "Edit private offer comment" : "Add private offer comment";
     const editorLabel=document.createElement("label");
     editorLabel.textContent="Private note for this offer (saved on this computer)";
     const editorInput=document.createElement("textarea");
-    editorInput.maxLength=2000; editorInput.value=savedOfferNote?.comment||"";
+    editorInput.maxLength=10000; editorInput.value=savedOfferNote?.comment||"";
     editorInput.placeholder="For example: rental failed, unusual network behavior, or host notes";
     const saveButton=document.createElement("button");
     saveButton.type="button"; saveButton.textContent="Save offer comment";
@@ -336,7 +377,7 @@ function historyList(list){
       box.append(runTitle,steps);
     }
     const note=document.createElement("textarea");
-    note.value=h.comment; note.maxLength=2000; note.placeholder="Private comment";
+    note.value=h.comment; note.maxLength=10000; note.placeholder="Private comment";
     const button=document.createElement("button");
     button.textContent="Save comment";
     button.onclick=async()=>{

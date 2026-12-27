@@ -20,7 +20,7 @@ import gaming as g
 import preferences as pref
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 32768
+app.config["MAX_CONTENT_LENGTH"] = 65536
 token = secrets.token_urlsafe(32)
 lock = threading.Lock()
 storage_path = g.PRIVATE / "storage.json"
@@ -323,6 +323,11 @@ def offer_comments_for(row):
     comments = data.get("comments", [])
     changed = False
     for comment in comments:
+        # Older user notes predate explicit source tags. Normalize them so
+        # they can be edited safely without matching system-generated notes.
+        if not comment.get("source") and comment.get("offer_id") is not None:
+            comment["source"] = "user-offer"
+            changed = True
         if str(comment.get("offer_id")) == str(row.get("id")):
             for key in ("machine_id", "host_id"):
                 if comment.get(key) is None and row.get(key) is not None:
@@ -346,7 +351,7 @@ def save_offer_comment(row, text):
     offer_id = str(row["id"])
     matching = [comment for comment in comments
                 if str(comment.get("offer_id")) == offer_id and
-                comment.get("source") != "linux-preflight"]
+                comment.get("source") == "user-offer"]
     if not text:
         data["comments"] = [comment for comment in comments if comment not in matching]
         write(offer_comments_path, data)
@@ -361,6 +366,51 @@ def save_offer_comment(row, text):
         comments.append(entry)
     write(offer_comments_path, data)
     return entry
+
+
+def save_previous_offer_comment(row, reference, text):
+    """Edit one displayed machine/host comment without replacing its source data."""
+    if not isinstance(reference, dict) or not reference.get("source"):
+        raise ValueError("The previous comment reference is missing its source.")
+    if not isinstance(text, str) or len(text) > 10000:
+        raise ValueError("Previous comments must be text with at most 10,000 characters.")
+    identity_fields = ("offer_id", "machine_id", "host_id", "instance_id", "run")
+    reference_fields = {key: reference[key] for key in identity_fields if reference.get(key) is not None}
+    if not reference_fields:
+        raise ValueError("The previous comment has no stable offer, machine, host or instance ID.")
+    data = read(offer_comments_path)
+    comments = data.get("comments", [])
+    matching = [comment for comment in comments
+                if comment.get("source") == reference["source"] and
+                all(str(comment.get(key)) == str(value)
+                    for key, value in reference_fields.items())]
+    if len(matching) != 1:
+        raise ValueError("That previous comment is missing or ambiguous. Search offers again.")
+    entry = matching[0]
+    belongs_to_offer = (
+        str(entry.get("offer_id")) == str(row.get("id")) or
+        (entry.get("machine_id") is not None and
+         str(entry["machine_id"]) == str(row.get("machine_id"))) or
+        (entry.get("host_id") is not None and
+         str(entry["host_id"]) == str(row.get("host_id")))
+    )
+    if not belongs_to_offer:
+        raise ValueError("That comment does not belong to this offer, machine or host.")
+    now = pref.now()
+    if entry.get("source") == "user-offer":
+        if text.strip():
+            entry["comment"] = text.strip()
+            entry["updated_at"] = now
+        else:
+            data["comments"] = [comment for comment in comments if comment is not entry]
+    elif text.strip():
+        entry["manual_comment"] = text.strip()
+        entry["updated_at"] = now
+    else:
+        entry.pop("manual_comment", None)
+        entry["updated_at"] = now
+    write(offer_comments_path, data)
+    return offer_comments_for(row)
 
 
 def record_host_preflight(host_id, instance_id, run, topology=None, network=None, environment=None):
@@ -1137,15 +1187,28 @@ def api(action):
                 if not row:
                     raise ValueError("This offer is no longer in the current search.")
                 comment = data.get("comment", "")
-                if not isinstance(comment, str) or len(comment) > 2000:
-                    raise ValueError("Offer comments must be text with at most 2,000 characters.")
+                if not isinstance(comment, str) or len(comment) > 10000:
+                    raise ValueError("Offer comments must be text with at most 10,000 characters.")
                 save_offer_comment(row, comment.strip())
                 row["private_comments"] = offer_comments_for(row)
+                return {"ok": True, "private_comments": row["private_comments"]}
+            if action == "edit-previous-comment":
+                if data.get("revision") != revision:
+                    raise ValueError("Search again before editing this comment.")
+                offer_id = int(data["id"])
+                row = catalog.get(offer_id)
+                if not row:
+                    raise ValueError("This offer is no longer in the current search.")
+                row["private_comments"] = save_previous_offer_comment(
+                    row, data.get("reference"), data.get("comment", ""))
                 return {"ok": True, "private_comments": row["private_comments"]}
             if state["stage"] in ("verify", "working"):
                 return state
             if action == "comment":
-                pref.update(int(data["instance"]), comment=data["comment"][:2000])
+                comment = data.get("comment", "")
+                if not isinstance(comment, str) or len(comment) > 10000:
+                    raise ValueError("Comments must be text with at most 10,000 characters.")
+                pref.update(int(data["instance"]), comment=comment)
                 return {"history":pref.records()}
             if action == "preferences":
                 if data["timezone"] not in pref.ZONES or data["keyboard"] not in pref.KEYS:
