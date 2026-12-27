@@ -16,7 +16,7 @@ python -m pip install -r requirements.txt
 python wizard.py
 ```
 
-On Windows you can also double-click **Wizard.cmd** after installing dependencies. Use Python 3.11+ to run the optional tests. Keep the terminal open. The browser uses a private link on 127.0.0.1:8765. Do not share that link. Only run one deployment at a time.
+On Windows you can also double-click **Wizard.cmd** after installing dependencies. Keep the terminal open. The browser uses a private link on 127.0.0.1:8765. Do not share that link. If the Wizard is already running, opening **Wizard.cmd** again reopens its existing private link instead of starting a second server. Only run one deployment at a time.
 
 ## Rent and deploy in the browser
 

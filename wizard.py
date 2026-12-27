@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import subprocess as sp
+import sys
 import threading
 import time
 import webbrowser
@@ -25,6 +26,7 @@ lock = threading.Lock()
 storage_path = g.PRIVATE / "storage.json"
 job_path = g.PRIVATE / "deployment.json"
 offer_comments_path = g.PRIVATE / "offer-comments.json"
+session_path = g.PRIVATE / "wizard-session.json"
 catalog = {}
 revision = None
 state = {"stage": "idle", "message": "", "since": None, "events": []}
@@ -108,6 +110,37 @@ def index():
 def script():
     return Response((g.ROOT / "wizard.js").read_text(encoding="utf-8"),
                     content_type="text/javascript; charset=utf-8")
+
+
+@app.get("/_wizard/health")
+def health():
+    return {"ok": True}
+
+
+def existing_wizard_link():
+    """Return the active server's private link, or fail safely if its port is occupied."""
+    client = requests.Session()
+    client.trust_env = False
+    try:
+        response = client.get(root + "/_wizard/health", timeout=1)
+    except requests.ConnectionError:
+        return None
+    except requests.RequestException as exc:
+        raise RuntimeError("Could not check the existing Wizard on port 8765; close it before starting another.") from exc
+    finally:
+        client.close()
+    if response.status_code != 200:
+        raise RuntimeError(
+            "Port 8765 is already in use by an older Wizard or another app. "
+            "Close that process before starting the Wizard again."
+        )
+    link = read(session_path).get("url", "")
+    if not link.startswith(root + "/#"):
+        raise RuntimeError(
+            "A Wizard is already listening on port 8765, but its private link is unavailable. "
+            "Close that Wizard process and start it again."
+        )
+    return link
 
 
 def vast(method, url, **kwargs):
@@ -1074,9 +1107,25 @@ def api(action):
 
 if __name__ == "__main__":
     from werkzeug.serving import make_server
+    g.PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        current_link = existing_wizard_link()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    if current_link:
+        print("Wizard is already running. Opening its existing private link:", current_link, flush=True)
+        webbrowser.open(current_link)
+        raise SystemExit(0)
     init()
     server = make_server("127.0.0.1", 8765, app, threaded=True)
     url = root + "/#" + token
+    write(session_path, {"url": url, "pid": os.getpid()})
     print("Private local link:", url, flush=True)
-    webbrowser.open(url)
-    server.serve_forever()
+    try:
+        webbrowser.open(url)
+        server.serve_forever()
+    finally:
+        current = read(session_path)
+        if current.get("pid") == os.getpid():
+            session_path.unlink(missing_ok=True)
