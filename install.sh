@@ -10,7 +10,7 @@ if [[ ${1:-} == --render-only && $# == 2 ]]; then
   work=$2
   render_only=true
 else
-  [[ $# == 0 && $EUID == 0 && $(uname -m) == x86_64 ]]
+  [[ $# == 1 && ${1:-} == --erase-linux && $EUID == 0 && $(uname -m) == x86_64 ]]
   [[ $(systemd-detect-virt --vm) == kvm ]]
   [[ $(systemd-detect-virt --container || true) == none ]]
   exec 9>/run/vast-reinstall-template.lock
@@ -94,8 +94,7 @@ bash reinstall.sh windows --image-name 'Windows 11 Enterprise LTSC 2024 Evaluati
   --username vast --ssh-key "$PWD/payload/authorized_keys" --ssh-port "$port" --target-disk "$disk" </dev/null
 touch armed
 sync
-echo Rebooting.
-systemctl reboot
+echo "Ready. Copy the Windows host key, then reboot with systemctl reboot."
 WORKER
 cat >"$work/patch.py" <<'PATCHER'
 import pathlib, subprocess, sys
@@ -173,19 +172,19 @@ function Reboot {
 function Download($name) {
   $row = Get-Content packages.txt | Where-Object { $_.StartsWith("$name ") }
   $file, $hash, $url = $row -split ' '
-  if (!(Test-Path $file) -or (Get-FileHash $file).Hash -ne $hash) {
+  if (!(Test-Path $file) -or ($hash -ne "-" -and (Get-FileHash $file).Hash -ne $hash)) {
     Write-Output "DOWNLOAD $url" | Out-Host
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -UseBasicParsing $url -OutFile "$file.part" -TimeoutSec 1800
-    if ((Get-FileHash "$file.part").Hash -ne $hash) { throw "Bad checksum: $file" }
+    if ($hash -ne "-" -and (Get-FileHash "$file.part").Hash -ne $hash) { throw "Bad checksum: $file" }
     Move-Item "$file.part" $file -Force
   }
   return "$root\$file"
 }
-function NvidiaSignature($file) {
+function VendorSignature($file, $vendor) {
   $s = Get-AuthenticodeSignature $file
-  if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike '*NVIDIA*') {
-    throw "Invalid NVIDIA signature: $file"
+  if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike "*$vendor*") {
+    throw "Invalid vendor signature: $file"
   }
 }
 if ($Register) {
@@ -199,13 +198,18 @@ if ($Register) {
 }
 Start-Transcript "$root\setup.log" -Append | Out-Null
 $ProgressPreference = 'SilentlyContinue'
-$state = [pscustomobject]@{runs=0; failures=0; reboots=0; ssh=$false; driver=$false; cuda=$false; complete=$false; error=$null}
+$state = [pscustomobject]@{runs=0; failures=0; reboots=0; ssh=$false; driver=$false; tailscale=$false; sunshine=$false; moonlight=$false; complete=$false; error=$null}
 if (Test-Path state.json) { $state = Get-Content -Raw state.json | ConvertFrom-Json }
 try {
   if ($state.complete) { exit }
   if ($state.runs -ge 8 -or $state.failures -ge 3) { throw 'Setup retry limit reached' }
   $state.runs++; Save
   $cfg = Get-Content -Raw inventory.json | ConvertFrom-Json
+  # Leave Windows Update available for manual downloads and installs.
+  $update = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+  New-Item "$update\AU" -Force | Out-Null
+  New-ItemProperty "$update\AU" -Name NoAutoUpdate -Value 1 -PropertyType DWord -Force | Out-Null
+  New-ItemProperty $update -Name ExcludeWUDriversInQualityUpdate -Value 1 -PropertyType DWord -Force | Out-Null
   if (!$state.ssh) {
     Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
     if (!(Get-NetFirewallRule -Name VastSSHGuard -ErrorAction SilentlyContinue)) {
@@ -258,39 +262,51 @@ Subsystem sftp sftp-server.exe
   if ((Get-PSDrive C).Free -lt 15GB) { throw 'GPU setup needs 15 GiB free' }
   if (!$state.driver) {
     $driver = Download nvidia.exe
-    NvidiaSignature $driver
+    VendorSignature $driver NVIDIA
     $extractor = Download 7zr.exe
     $null = Run $extractor @('x','-y',"-o$root\driver",$driver) @(0) 900
-    NvidiaSignature "$root\driver\setup.exe"
+    VendorSignature "$root\driver\setup.exe" NVIDIA
     $code = Run "$root\driver\setup.exe" @('-s','-n','Display.Driver') @(0,1)
     $service = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
     if ($service.Type -ne 1 -or $service.ImagePath -notmatch 'nvlddmkm\.sys') { throw 'NVIDIA driver not registered' }
     $state.driver=$true; Save
     if ($code -eq 1) { Reboot; exit }
   }
-  if (!$state.cuda) {
-    $cuda = Download cuda.exe
-    NvidiaSignature $cuda
-    $components = ((Get-Content -Raw components.txt).Trim() -split ' ' | ForEach-Object { $_+'_13.0' })
-    $code = Run $cuda (@('-s','-n') + $components) @(0,1,3010)
-    $state.cuda=$true; Save
-    if ($code -ne 0) { Reboot; exit }
+  if (!$state.tailscale) {
+    $msi = Download tailscale.msi
+    VendorSignature $msi Tailscale
+    $null = Run msiexec.exe @('/i',$msi,'/qn','/norestart','TS_UNATTENDEDMODE=always') @(0,3010)
+    $state.tailscale=$true; Save
+  }
+  if (!$state.sunshine) {
+    $msi = Download sunshine.msi
+    $null = Run msiexec.exe @('/i',$msi,'/qn','/norestart') @(0,3010)
+    $state.sunshine=$true; Save
+  }
+  if (!$state.moonlight) {
+    $zip = Download moonlight.zip
+    Expand-Archive -LiteralPath $zip -DestinationPath "$env:ProgramFiles\Moonlight" -Force
+    $moonlight = Get-ChildItem "$env:ProgramFiles\Moonlight" -Filter Moonlight.exe -Recurse | Select-Object -First 1
+    if (!$moonlight) { throw 'Moonlight executable missing' }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Moonlight.lnk")
+    $shortcut.TargetPath = $moonlight.FullName
+    $shortcut.WorkingDirectory = $moonlight.DirectoryName
+    $shortcut.Save()
+    $state.moonlight=$true; Save
   }
   $smi = "$env:windir\System32\nvidia-smi.exe"
   if (!(Test-Path $smi)) { $smi = "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe" }
   $rows = @(& $smi --query-gpu=uuid,name,driver_version --format=csv,noheader)
-  if ($LASTEXITCODE -ne 0 -or !$rows.Count -or @($rows | Where-Object { $_ -notmatch ',\s*580\.88\s*$' }).Count) {
+  if ($LASTEXITCODE -ne 0 -or !$rows.Count -or @($rows | Where-Object { $_ -notmatch ',\s*621\.47\s*$' }).Count) {
     if (!$state.reboots) { Reboot; exit }
     throw 'NVIDIA GPU validation failed'
   }
   $devices = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'PCI\VEN_10DE*')
   if ($devices.Count -ne $rows.Count -or @($devices | Where-Object Status -ne OK).Count) { throw 'NVIDIA PnP devices are not all healthy' }
-  $nvcc = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe"
-  $version = & $nvcc --version
-  if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch 'V13\.0\.48\b') { throw 'CUDA toolkit validation failed' }
   $state.complete=$true; $state.error=$null; Save
   Write-Output $rows
-  Write-Output 'SETUP_COMPLETE: SSH, NVIDIA 580.88 and CUDA 13.0.48 installed'
+  Write-Output 'SETUP_COMPLETE: SSH, NVIDIA 621.47, Tailscale, Sunshine and Moonlight installed'
 } catch {
   $state.failures++; $state.error="$_"; Save
   Write-Error $_ -ErrorAction Continue
@@ -298,13 +314,12 @@ Subsystem sftp sftp-server.exe
 } finally { Stop-Transcript | Out-Null }
 POWERSHELL
 cat >"$work/payload/packages.txt" <<'PACKAGES'
-nvidia.exe 90c49f925b41ee062e02cc8094a16b6d057abfde4e85235a76d63ffe267f63a9 https://us.download.nvidia.com/Windows/580.88/580.88-desktop-win10-win11-64bit-international-dch-whql.exe
-cuda.exe 9244f71a248ae99a71e2974907fa16818090d48f0589a5b67035e1dbe1e05c03 https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe
+nvidia.exe - https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe
+tailscale.msi - https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi
+sunshine.msi 1d7fed8beecd5889dc7ff14cf9f42d6d38f37c3066c13c6c2a5f4e91847e0ccf https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi
+moonlight.zip 6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip
 7zr.exe ad4c82fadcbdf93c03b4fc440f300509c7d60c5c2f4d183e35d9d70d6957037d https://github.com/ip7z/7zip/releases/download/26.03/7zr.exe
 PACKAGES
-cat >"$work/payload/components.txt" <<'COMPONENTS'
-nvcc crt nvvm cudart nvrtc nvrtc_dev nvjitlink nvfatbin nvptxcompiler thrust cublas cublas_dev cufft cufft_dev curand curand_dev cusolver cusolver_dev cusparse cusparse_dev npp npp_dev nvjpeg nvjpeg_dev nvml_dev opencl cuda_profiler_api cupti sanitizer nvtx cuobjdump nvdisasm nvprune cuxxfilt
-COMPONENTS
 chmod 700 "$work/worker.sh"
 $render_only && exit 0
 systemd-run --no-block --unit=vast-reinstall \

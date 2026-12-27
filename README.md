@@ -1,74 +1,35 @@
 <!-- SPDX-License-Identifier: ISC -->
-# Windows on Vast.ai
+# Windows gaming on Vast.ai
 
-Turn a fresh Vast.ai KVM rental into Windows with public-key SSH, NVIDIA drivers
-and the CUDA toolkit. Windows runs directly in the rented VM with its assigned GPU.
+Convert a fresh x86-64 Vast.ai KVM rental to Windows 11 Enterprise LTSC 2024 Evaluation using the pinned upstream reinstall workflow. Windows runs as the guest and uses the GPU passed through by Vast. This fork targets the GeForce RTX 5080 rental.
 
-**[Open the Windows template on Vast.ai](https://cloud.vast.ai/?ref_id=527355&creator_id=527355&name=Windows%2011%20KVM%20on%20Vast.ai)**
+## Provision a fresh VM
 
-## Use the template
-
-1. Add your SSH public key to your Vast account before renting.
-2. Choose a fresh x86-64 KVM rental. Request **150 GB disk**. This is intended
-   only for a brand-new rental whose disk has no valuable data.
-3. Let installation and its automatic reboots finish. **The entire Linux boot
-   disk, including all partitions, is erased without confirmation or recovery.**
-4. Connect using your key, the original public IP/mapped SSH port, and user `vast`:
+1. Rent a KVM instance with at least 100 GiB, for example with the Vast Ubuntu VM terminal image. Add your SSH public key in Vast and confirm SSH access as root. The script checks for at least 100 billion bytes on the boot disk.
+2. Transfer `install.sh` to the guest and run the command below. **The subsequent Windows installation erases the entire Linux boot disk.**
+3. Monitor `journalctl -fu vast-reinstall`. When the worker says it is ready, save the Windows SSH host key printed to the journal. Only then run `systemctl reboot`. The WinPE installer and Windows use different SSH identities.
+4. After Windows setup, connect as `vast` with your SSH public key using the original mapped direct SSH port. Verify the pinned Windows SSH key. Check `C:\ProgramData\VastWindows\state.json` and `setup.log`. SSH may become ready before the apps and driver.
+5. If you need a Windows desktop password, set it from your key-authenticated Windows SSH session with `net user vast *`. Enter it interactively. The installer generates an initial random password. Windows SSH accepts public keys and RDP is disabled.
 
 ```sh
-ssh -p PUBLIC_SSH_PORT vast@PUBLIC_IP
+sudo bash install.sh --erase-linux
 ```
 
-Save the Windows SSH host key printed before reboot and verify it when connecting.
-The intermediate installer has a different host key. SSH can become available
-before the NVIDIA/CUDA installation finishes.
+This script is intended to be run inside the VM over SSH. It exceeds the Vast template inline script limit. Use `bash install.sh --render-only /tmp/vast-windows-review` to inspect the generated setup files without initiating the conversion.
 
-| Component | Included |
-| --- | --- |
-| Windows | Windows 11 Enterprise LTSC 2024 Evaluation |
-| Access | Public-key SSH; password SSH and RDP disabled |
-| GPU software | GeForce 580.88 and CUDA Toolkit 13.0.0 |
+## Gaming setup
 
-The driver targets supported Turing-and-newer GeForce cards. Datacenter GPUs may
-need a different driver. A purchased Windows license is not included.
+- NVIDIA GeForce Game Ready 621.47 WHQL, pinned to a desktop Windows 11 driver. The setup checks NVIDIA signatures and validates the installed version and PCI display device. CUDA Toolkit is omitted because it is not needed for streaming.
+- Tailscale in unattended mode. From Windows SSH, run `& "$env:ProgramFiles\Tailscale\tailscale.exe" up --unattended` and approve the login link for your tailnet.
+- Sunshine host and Moonlight 6.2.0 portable client. The setup adds a Moonlight Start menu shortcut on the guest. For streaming **from** the VM, use Moonlight on your local PC.
+- Windows Update is manual via Settings → Windows Update. The setup also excludes Windows Update driver delivery through policy.
 
-Its automatic
-checks cover device health and driver/compiler versions; a real CUDA workload
-must be tested separately.
-
-## Template configuration
-
-- Image: `docker.io/vastai/kvm`.
-- On-start script: paste the **entire [install.sh](install.sh)**.
-- ReadMe: paste [TEMPLATE-README.md](TEMPLATE-README.md).
-
-The script is readable text under Vast's 16,384-byte limit. It embeds our setup
-code and does not download from this repository. It uses pinned upstream
-[bin456789/reinstall](https://github.com/bin456789/reinstall/tree/80c3d5e175f39c2d2bbd267cd583842140154140)
-for WinPE/Windows Setup, networking and VirtIO drivers. OS and package downloads
-remain necessary. No nested Windows preparation VM is used.
-
-Inspect the embedded files without installing anything:
+On your PC forward the Sunshine configuration port through SSH:
 
 ```sh
-bash install.sh --render-only /tmp/vast-windows-review
+ssh -N -L 47990:127.0.0.1:47990 -p PUBLIC_SSH_PORT vast@PUBLIC_IP
 ```
 
-Follow progress with `journalctl -fu vast-reinstall` in original Linux,
-`/reinstall.log` in the intermediate installer, and
-`C:\ProgramData\VastWindows\setup.log` / `state.json` in Windows. The Windows
-scheduled task is `VastWindowsSetup`; `complete: true` means its setup checks passed.
+Open [the Sunshine web interface](https://localhost:47990), set the Sunshine credentials, then add the VM's Tailscale IP in your local Moonlight client. Enter Moonlight's PIN in Sunshine. Successful streaming requires a Windows display that Sunshine can capture.
 
-## Verification
-
-**Validated end to end (2026-10-08)** on a fresh RTX 4090 rental: unattended
-install, three Windows boots, public-key SSH, NVIDIA 580.88 and CUDA 13.0.48,
-`complete: true`. The earlier failure, Windows running without SSH, was an
-`msiexec` hang caused by the bootstrap quoting every argument (including `/i`,
-`/qn`); fixed by quoting only arguments that contain whitespace. A failed setup is
-still not retried until the next boot, and a real CUDA workload has not been tested.
-
-## License
-
-SPDX-License-Identifier: **ISC**. See [LICENSE](LICENSE).
-Upstream reinstall and downloaded software retain their own licenses.
+Windows activation and a purchased license are outside the installer. See [LICENSE](LICENSE). Upstream and downloaded software retain their licenses.
