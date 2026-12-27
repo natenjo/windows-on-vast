@@ -793,9 +793,11 @@ def rent(data):
     active_instance = None
     active_started = None
     state = {"stage": "idle", "message": "", "since": None, "events": []}
+    # Create directly: the previously referenced saved template is marked vm=false
+    # in Vast's template API. Avoid applying that template to this request. All
+    # required image, network and launch fields are set explicitly below.
     payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal", vm=True,
                    runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
-                   template_hash_id="bd5df81513efccd9b0751c72326acb9b",
                    env={"-p 41641:41641/udp": "1"})
     progress("Submitting the rental request. Do not retry until Vast confirms the result.")
     result = vast("PUT", f"asks/{selected['id']}/", json=payload)
@@ -808,13 +810,16 @@ def rent(data):
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
                host_id=selected.get("host_id"),
                vcpus=selected.get("cpu_cores_effective"),
-               smb=data["smb"], pair=data["pair"])
+               smb=data["smb"], pair=data["pair"], vm_requested=True)
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
     write(job_path, job)
     started = pref.now()
     pref.update(job["id"], started=started, hardware=selected, disk=g.cfg["disk"],
                 status="booked", comment=data.get("comment", "")[:2000],
+                vm_requested=True,
+                create_config={"vm": True, "image": "vastai/kvm:ubuntu_terminal",
+                               "template_hash_id": None},
                 timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     active_instance = job["id"]
     active_started = started
@@ -822,7 +827,7 @@ def rent(data):
     state = {"stage": "idle", "message": "", "since": None, "events": []}
     pref.update(job["id"], run_number=1, run_started=started, runs=[])
     start_deployment_log(job["id"], started, selected)
-    progress(f"Booked instance {job['id']}.")
+    progress(f"Booked instance {job['id']} with a direct KVM VM request (vm=true; no saved template).")
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
     return state
 
