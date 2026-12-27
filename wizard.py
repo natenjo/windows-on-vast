@@ -294,10 +294,15 @@ def find_guest(job):
 
 def capture_host_key(host, port, path):
     """Capture the fresh guest's key even if Windows ssh-keyscan cannot agree on KEX."""
-    scan = sp.run([ssh_tool("ssh-keyscan"), "-T", "6", "-p", str(port), "-t", "ed25519", host],
-                  capture_output=True, timeout=15)
-    if scan.stdout.strip():
-        path.write_bytes(scan.stdout)
+    try:
+        scan = sp.run([ssh_tool("ssh-keyscan"), "-T", "6", "-p", str(port), "-t", "ed25519", host],
+                      capture_output=True, timeout=8)
+        raw = scan.stdout
+    except sp.TimeoutExpired:
+        # Some Windows builds never return from an incompatible KEX negotiation.
+        raw = b""
+    if raw.strip():
+        path.write_bytes(raw)
     else:
         # ssh-keyscan in some Windows OpenSSH builds aborts when the host offers
         # sntrup761x25519. A normal SSH handshake can still negotiate curve25519.
