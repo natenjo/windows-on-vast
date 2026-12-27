@@ -42,6 +42,24 @@ def ssh_tool(name):
     return None
 
 
+# Vast's API distinguishes a full virtual machine from a Docker container with
+# the `vm` create flag. Keep this probe shared by the console installer and the
+# browser wizard so neither can stage the destructive installer in a container.
+LINUX_RUNTIME_PROBE = r'''set +e
+vm=$(systemd-detect-virt --vm 2>/dev/null)
+container=$(systemd-detect-virt --container 2>/dev/null)
+pid1=$(ps -p 1 -o comm= 2>/dev/null | tr -d '[:space:]')
+systemd_state=not-systemd
+if [ "$pid1" = systemd ] && command -v systemctl >/dev/null 2>&1; then
+  systemd_state=$(systemctl is-system-running 2>&1)
+fi
+printf 'vm=%s\ncontainer=%s\npid1=%s\nsystemd_state=%s\n' \
+  "${vm:-unknown}" "${container:-unknown}" "${pid1:-unknown}" "${systemd_state:-unknown}"
+hostname
+lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS 2>&1
+'''
+
+
 def save():
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2), encoding="utf8")
@@ -81,7 +99,7 @@ def offers(cfg):
                         headers={"Authorization": "Bearer " + cfg["vast_api_key"]},
                         timeout=25, allow_redirects=False)
     res.raise_for_status()
-    rows = [r for r in res.json()["offers"] if r["vms_enabled"] and
+    rows = [r for r in res.json()["offers"] if r.get("vms_enabled") is True and
             r["cpu_cores_effective"] >= cfg["cores"] and r["disk_space"] >= cfg["disk"]]
     return sorted(rows, key=lambda x: x["dph_total"])
 
@@ -274,11 +292,39 @@ def install(prompt=input, trust=None):
     remote = [ssh_tool("ssh"), "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
     if trust:
         remote[1:1] = ["-o", "UserKnownHostsFile=" + trust.as_posix(), "-o", "BatchMode=yes"]
-    sp.run(remote + ["hostname; lsblk; systemd-detect-virt --vm"], check=True)
+    probe = sp.run(remote + ["bash -s"], input=LINUX_RUNTIME_PROBE.encode("utf-8"),
+                   capture_output=True, timeout=30, check=False)
+    stdout = probe.stdout.decode("utf-8", errors="replace")
+    stderr = probe.stderr.decode("utf-8", errors="replace")
+    print(stdout, end="")
+    if stderr:
+        print(stderr, end="")
+    if probe.returncode:
+        raise sp.CalledProcessError(probe.returncode, remote, output=stdout, stderr=stderr)
+    values = dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
+    systemd_state = values.get("systemd_state", "unknown").strip()
+    if (values.get("vm", "").strip() not in ("kvm", "qemu") or
+            values.get("container", "").strip() != "none" or
+            values.get("pid1", "").strip() != "systemd" or
+            systemd_state not in ("running", "degraded")):
+        raise RuntimeError(
+            "This SSH endpoint is not a ready full KVM guest "
+            f"(vm={values.get('vm', 'unknown')}, container={values.get('container', 'unknown')}, "
+            f"PID 1={values.get('pid1', 'unknown')}, systemd={systemd_state}). "
+            "The installer was not staged and the disk was not changed."
+        )
     warning = f"ERASE {host}:{port}"
     if prompt(f"All data on this boot disk will be lost. Type {warning}: ") != warning:
         return
-    sp.run(remote + ["bash -s -- --erase-linux"], input=(ROOT / "install.sh").read_bytes(), check=True)
+    staged = sp.run(remote + ["bash -s -- --erase-linux"], input=(ROOT / "install.sh").read_bytes(),
+                    capture_output=True, timeout=3600, check=False)
+    if staged.stdout:
+        print(staged.stdout.decode("utf-8", errors="replace"), end="")
+    if staged.stderr:
+        print(staged.stderr.decode("utf-8", errors="replace"), end="")
+    if staged.returncode:
+        raise sp.CalledProcessError(staged.returncode, remote,
+                                    output=staged.stdout, stderr=staged.stderr)
     work = "/var/lib/vast-reinstall"
     print("Waiting for boot files. To diagnose, check journalctl -u vast-reinstall.")
     key = sp.check_output(remote + [

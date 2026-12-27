@@ -287,36 +287,56 @@ def save_offer_comment(row, text):
     return entry
 
 
-def record_host_preflight(host_id, instance_id, run, topology, network=None):
+def record_host_preflight(host_id, instance_id, run, topology=None, network=None, environment=None):
     """Keep one evolving Linux preflight note per host, instance and deployment run."""
     if host_id is None:
         return
-    cpu_count = topology.get("cpu_count", "unknown")
-    layout = (f"{topology.get('sockets', '?')} sockets × "
-              f"{topology.get('cores_per_socket', '?')} cores × "
-              f"{topology.get('threads_per_core', '?')} threads")
-    advertised = topology.get("vast_advertised_vcpus")
-    text = f"Linux preflight: {cpu_count} logical CPUs ({layout}); Vast advertised {advertised if advertised is not None else 'unknown'} vCPUs."
-    if network is None:
-        text += " Tailscale UDP preflight was not reached."
-    else:
-        mapped = (f"mapped to external UDP {network['vast_udp_host_port']}"
-                  if network.get("vast_udp_host_port") else "not mapped by Vast")
-        text += (f" Tailscale netcheck UDP outbound={network.get('udp_outbound')}; "
-                 f"Vast UDP 41641 {mapped}; {network.get('assessment', 'assessment unavailable')}.")
-
     data = read(offer_comments_path)
     comments = data.setdefault("comments", [])
     entry = next((comment for comment in comments
                   if comment.get("source") == "linux-preflight" and
                   str(comment.get("instance_id")) == str(instance_id) and
                   int(comment.get("run", 1)) == int(run)), None)
+    if environment is None and entry:
+        environment = entry.get("runtime_preflight")
+    sections = []
+    if environment:
+        sections.append(
+            "Linux runtime: "
+            f"VM={environment.get('vm', 'unknown')}; "
+            f"container={environment.get('container', 'unknown')}; "
+            f"PID 1={environment.get('pid1', 'unknown')}; "
+            f"systemd={environment.get('systemd_state', 'unknown')}"
+            f" ({'compatible' if environment.get('compatible') else 'incompatible'})."
+        )
+    if topology:
+        cpu_count = topology.get("cpu_count", "unknown")
+        layout = (f"{topology.get('sockets', '?')} sockets × "
+                  f"{topology.get('cores_per_socket', '?')} cores × "
+                  f"{topology.get('threads_per_core', '?')} threads")
+        advertised = topology.get("vast_advertised_vcpus")
+        sections.append(
+            f"Linux CPU preflight: {cpu_count} logical CPUs ({layout}); Vast advertised "
+            f"{advertised if advertised is not None else 'unknown'} vCPUs."
+        )
+    if network is None:
+        sections.append("Tailscale UDP preflight was not reached.")
+    else:
+        mapped = (f"mapped to external UDP {network['vast_udp_host_port']}"
+                  if network.get("vast_udp_host_port") else "not mapped by Vast")
+        sections.append(
+            f"Tailscale netcheck UDP outbound={network.get('udp_outbound')}; "
+            f"Vast UDP 41641 {mapped}; {network.get('assessment', 'assessment unavailable')}."
+        )
+    text = " ".join(sections)
     now = pref.now()
     if entry is None:
         entry = {"host_id": host_id, "instance_id": int(instance_id), "run": int(run),
                  "source": "linux-preflight", "observed_at": now}
         comments.append(entry)
     entry.update(host_id=host_id, preflight_comment=text, updated_at=now)
+    if environment is not None:
+        entry["runtime_preflight"] = environment
     route = entry.get("tailscale_route_result")
     entry["comment"] = text + (f" Final Windows Tailscale path: {route}." if route else "")
     write(offer_comments_path, data)
@@ -517,6 +537,35 @@ def linux_cpu_topology(host, port, known_hosts):
     return topology
 
 
+def linux_environment_preflight(host, port, known_hosts):
+    """Identify a full Vast KVM guest before any packages or disk tooling run."""
+    result = linux_command(host, port, known_hosts, g.LINUX_RUNTIME_PROBE,
+                           timeout=30, check=False)
+    values = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key in {"vm", "container", "pid1", "systemd_state"}:
+                values[key] = value.strip()
+    environment = {
+        "vm": values.get("vm", "unknown"),
+        "container": values.get("container", "unknown"),
+        "pid1": values.get("pid1", "unknown"),
+        "systemd_state": values.get("systemd_state", "unknown"),
+        "details": (result.stdout + "\n" + result.stderr).strip()[-1600:],
+    }
+    environment["compatible"] = (
+        result.returncode == 0 and
+        environment["vm"] in ("kvm", "qemu") and
+        environment["container"] == "none" and
+        environment["pid1"] == "systemd" and
+        environment["systemd_state"] in ("running", "degraded")
+    )
+    if result.returncode:
+        environment["command_error"] = f"SSH probe exited with status {result.returncode}"
+    return environment
+
+
 def tailscale_linux_preflight(host, port, known_hosts, udp_host_port):
     # Tailscale's official installer is used only if the disposable Linux guest lacks its CLI.
     # The guest is not authenticated or added to the tailnet; netcheck only probes UDP/STUN.
@@ -651,6 +700,21 @@ def deploy(job):
         progress(f"Waiting for instance {job['id']} and SSH.")
         host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
         pref.update(job["id"], udp_requested=True, udp_host_port=udp_host_port)
+        progress("Checking that the Linux SSH endpoint is a full KVM guest with working systemd.")
+        environment = linux_environment_preflight(host, port, path)
+        pref.update(job["id"], linux_environment_preflight=environment)
+        save_host_observation(record_host_preflight, job.get("host_id"), job["id"], active_run,
+                              None, None, environment)
+        summary = (f"VM={environment['vm']}; container={environment['container']}; "
+                   f"PID 1={environment['pid1']}; systemd={environment['systemd_state']}")
+        progress(f"Linux runtime preflight: {summary}.")
+        if not environment["compatible"]:
+            raise RuntimeError(
+                "Vast connected SSH to a Docker container instead of a full KVM guest. "
+                "The Windows installer requires a KVM guest with systemd. "
+                "No Tailscale packages were installed and the disk was not changed. "
+                f"Detected: {summary}."
+            )
         progress("Checking the Linux guest's CPU socket/core/thread layout before changing its disk.")
         topology = linux_cpu_topology(host, port, path)
         topology["vast_advertised_vcpus"] = job.get("vcpus")
@@ -729,7 +793,7 @@ def rent(data):
     active_instance = None
     active_started = None
     state = {"stage": "idle", "message": "", "since": None, "events": []}
-    payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal",
+    payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal", vm=True,
                    runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
                    template_hash_id="bd5df81513efccd9b0751c72326acb9b",
                    env={"-p 41641:41641/udp": "1"})
