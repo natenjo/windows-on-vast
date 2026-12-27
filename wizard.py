@@ -59,18 +59,20 @@ def init():
             state = {"stage": "error", "message": last.get("message", f"Deployment {instance} failed."),
                      "since": last.get("time"), "events": events, "instance": instance}
         elif record and record.get("status") == "booked" and job.get("existing"):
+            if job.get("vcpus") is None:
+                job["vcpus"] = (record.get("hardware") or {}).get("cpu_cores_effective")
             events = record.get("events", [])
             last = events[-1] if events else {}
             waiting_for_ssh = (last.get("stage") == "working" and
                                str(last.get("message", "")).startswith("Waiting for instance "))
             waiting_for_approval = last.get("stage") == "verify"
             if waiting_for_ssh or waiting_for_approval:
-                # Both resume points are safe: no host-key approval or disk operation has happened.
-                # Re-run the SSH probe after a restart so the key is captured and shown again.
+                # Both resume points are safe: the installer has not been staged or rebooted.
+                # Re-run the Linux preflight and SSH key capture after a restart.
                 active_instance = int(instance)
                 active_started = record.get("run_started") or record.get("started")
                 active_run = int(record.get("run_number", 1))
-                state = {"stage": "working", "message": "Resuming the safe SSH verification step.", "since": pref.now(),
+                state = {"stage": "working", "message": "Resuming Linux preflight and SSH setup.", "since": pref.now(),
                          "events": events, "instance": int(instance)}
                 threading.Thread(target=deploy, args=(job,), daemon=True).start()
 
@@ -293,7 +295,20 @@ def find_guest(job):
 
 
 def capture_host_key(host, port, path):
-    """Capture the fresh guest's key even if Windows ssh-keyscan cannot agree on KEX."""
+    """Trust and pin the first guest SSH key; reject changes to an existing pin."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".new")
+    temporary.unlink(missing_ok=True)
+    previous_fingerprint = None
+    if path.exists():
+        previous = sp.run([ssh_tool("ssh-keygen"), "-lf", str(path)],
+                          capture_output=True, text=True, timeout=10)
+        if previous.returncode:
+            raise ValueError("The saved Linux SSH host-key file could not be parsed.")
+        lines = previous.stdout.splitlines()
+        if not lines or len(lines[0].split()) < 2:
+            raise ValueError("The saved Linux SSH host-key fingerprint is missing.")
+        previous_fingerprint = lines[0].split()[1]
     try:
         scan = sp.run([ssh_tool("ssh-keyscan"), "-T", "6", "-p", str(port), "-t", "ed25519", host],
                       capture_output=True, timeout=8)
@@ -302,15 +317,14 @@ def capture_host_key(host, port, path):
         # Some Windows builds never return from an incompatible KEX negotiation.
         raw = b""
     if raw.strip():
-        path.write_bytes(raw)
+        temporary.write_bytes(raw)
     else:
         # ssh-keyscan in some Windows OpenSSH builds aborts when the host offers
         # sntrup761x25519. A normal SSH handshake can still negotiate curve25519.
         # Disable all authentication; this only records the host key and cannot log in.
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         result = sp.run([
             ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=6",
-            "-oUserKnownHostsFile=" + str(path), "-oGlobalKnownHostsFile=NUL",
+            "-oUserKnownHostsFile=" + temporary.as_posix(), "-oGlobalKnownHostsFile=NUL",
             "-oStrictHostKeyChecking=accept-new", "-oPreferredAuthentications=none",
             "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
             "-oKbdInteractiveAuthentication=no", "-oKexAlgorithms=curve25519-sha256",
@@ -318,18 +332,99 @@ def capture_host_key(host, port, path):
         ], capture_output=True, text=True, timeout=12)
         diagnostic = (result.stderr or "")
         if "REMOTE HOST IDENTIFICATION HAS CHANGED" in diagnostic:
-            raise ValueError("The SSH host key changed unexpectedly. Do not approve this host.")
-        if not path.exists() or not path.stat().st_size:
+            raise ValueError("The SSH host key changed unexpectedly; automatic pinning was refused.")
+        if not temporary.exists() or not temporary.stat().st_size:
             if "no matching key exchange method" in diagnostic.lower():
                 raise ValueError("No compatible SSH key-exchange method was negotiated.")
             return
-    keys = sp.run([ssh_tool("ssh-keygen"), "-lf", str(path)], capture_output=True, text=True, timeout=10)
+    keys = sp.run([ssh_tool("ssh-keygen"), "-lf", str(temporary)], capture_output=True, text=True, timeout=10)
     if keys.returncode:
         raise ValueError("The SSH host key could not be parsed.")
     fingerprints = keys.stdout.splitlines()
     if not fingerprints or len(fingerprints[0].split()) < 2:
         raise ValueError("Could not read the SSH host-key fingerprint.")
-    return fingerprints[0].split()[1]
+    fingerprint = fingerprints[0].split()[1]
+    if previous_fingerprint and fingerprint != previous_fingerprint:
+        temporary.unlink(missing_ok=True)
+        raise ValueError("The Linux SSH host key changed from its saved pin; refusing the connection.")
+    temporary.replace(path)
+    return fingerprint
+
+
+def linux_command(host, port, known_hosts, script, timeout=60, check=True):
+    remote = [ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=12",
+              "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + known_hosts.as_posix(),
+              "-p", str(port), "root@" + host, "bash -s"]
+    return sp.run(remote, input=script, text=True, capture_output=True,
+                  timeout=timeout, check=check)
+
+
+def linux_cpu_topology(host, port, known_hosts):
+    result = linux_command(host, port, known_hosts, "LC_ALL=C lscpu --json\n", timeout=30)
+    report = json.loads(result.stdout)
+    fields = {str(item.get("field", "")).rstrip(":").strip().lower(): item.get("data")
+              for item in report.get("lscpu", [])}
+
+    def number(field):
+        match = re.search(r"\d+", str(fields.get(field, "")))
+        return int(match.group()) if match else None
+
+    topology = {
+        "cpu_count": number("cpu(s)"),
+        "online_cpus": fields.get("on-line cpu(s) list"),
+        "threads_per_core": number("thread(s) per core"),
+        "cores_per_socket": number("core(s) per socket"),
+        "sockets": number("socket(s)"),
+        "numa_nodes": number("numa node(s)"),
+        "model": fields.get("model name"),
+    }
+    if topology["cpu_count"] is None:
+        raise ValueError("Linux lscpu did not report a logical CPU count.")
+    for field in ("threads_per_core", "cores_per_socket", "sockets"):
+        if topology[field] is None:
+            raise ValueError("Linux lscpu did not report a complete socket/core/thread topology.")
+    topology["topology_cpu_count"] = (topology["threads_per_core"] *
+                                      topology["cores_per_socket"] * topology["sockets"])
+    return topology
+
+
+def tailscale_linux_preflight(host, port, known_hosts, udp_host_port):
+    # Tailscale's official installer is used only if the disposable Linux guest lacks its CLI.
+    # The guest is not authenticated or added to the tailnet; netcheck only probes UDP/STUN.
+    script = r"""set -euo pipefail
+if ! command -v tailscale >/dev/null 2>&1; then
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "TAILSCALE_PREFLIGHT_UNAVAILABLE: curl is missing"
+    exit 0
+  fi
+  curl -fsSL https://tailscale.com/install.sh | sh
+fi
+systemctl enable --now tailscaled >/dev/null 2>&1 || systemctl start tailscaled
+timeout 45s tailscale netcheck
+"""
+    try:
+        result = linux_command(host, port, known_hosts, script, timeout=240, check=False)
+        output = (result.stdout + "\n" + result.stderr).strip()
+        match = re.search(r"(?im)^\s*\*?\s*UDP:\s*(true|false)\b", output)
+        udp_outbound = match.group(1).lower() == "true" if match else None
+        if udp_host_port and udp_outbound is True:
+            assessment = "favorable preflight; direct is plausible but not proven"
+        elif udp_outbound is False:
+            assessment = "outbound UDP unavailable; expect a relay"
+        elif not udp_host_port:
+            assessment = "no Vast UDP 41641 mapping; direct NAT traversal may still work, but relay risk is higher"
+        else:
+            assessment = "inconclusive; final route check is needed after Tailscale sign-in"
+        if result.returncode and udp_outbound is None:
+            output = (output or f"netcheck exited with status {result.returncode}")[-1200:]
+        return {"udp_outbound": udp_outbound, "vast_udp_mapped": bool(udp_host_port),
+                "vast_udp_host_port": udp_host_port, "assessment": assessment,
+                "details": output[-1200:]}
+    except Exception as exc:
+        return {"udp_outbound": None, "vast_udp_mapped": bool(udp_host_port),
+                "vast_udp_host_port": udp_host_port,
+                "assessment": "inconclusive; final route check is needed after Tailscale sign-in",
+                "details": f"{type(exc).__name__}: {str(exc)[:500]}"}
 
 
 def windows_ready():
@@ -395,15 +490,25 @@ def deploy(job):
         progress(f"Waiting for instance {job['id']} and SSH.")
         host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
         pref.update(job["id"], udp_requested=True, udp_host_port=udp_host_port)
-        approval.clear()
-        target = "existing VM" if job.get("existing") else "fresh VM"
-        progress(f"Verify the Linux SSH key for {host}:{port} before erasing the system disk on this {target}: {fingerprint}",
-                 "verify", fingerprint=fingerprint)
-        if not approval.wait(7200):
-            raise TimeoutError("SSH key confirmation timed out.")
-        network_note = (f"Vast mapped UDP 41641 to public port {udp_host_port}." if udp_host_port
-                        else "Vast did not report the requested UDP mapping; Tailscale may use DERP.")
-        progress(f"{network_note} Preparing Windows and pinning the Windows SSH key.")
+        progress("Checking the Linux guest's CPU socket/core/thread layout before changing its disk.")
+        topology = linux_cpu_topology(host, port, path)
+        topology["vast_advertised_vcpus"] = job.get("vcpus")
+        pref.update(job["id"], linux_preflight=topology)
+        count = topology["cpu_count"]
+        sockets = topology["sockets"]
+        cores = topology["cores_per_socket"]
+        threads = topology["threads_per_core"]
+        progress(f"Linux CPU preflight: {count} logical CPUs; {sockets} sockets × {cores} cores × {threads} threads.")
+        advertised = job.get("vcpus")
+        if advertised is not None and count < int(round(float(advertised))):
+            raise ValueError(f"Linux exposes {count} vCPUs, but Vast advertises {advertised:g}; Windows installation stopped before disk changes.")
+
+        progress("Checking outbound UDP and Vast's UDP 41641 mapping from Linux.")
+        network = tailscale_linux_preflight(host, port, path, udp_host_port)
+        pref.update(job["id"], tailscale_preflight=network)
+        progress(f"Tailscale preflight: {network['assessment']}. UDP outbound: {network['udp_outbound']}; "
+                 f"Vast UDP mapping: {udp_host_port or 'none'}.")
+        progress(f"Linux SSH key was captured and pinned automatically ({fingerprint}). Preparing Windows.")
         answers = iter([host, str(port), f"ERASE {host}:{port}", "y"])
         g.install(lambda _: next(answers), path)
         configure(job)
@@ -417,9 +522,6 @@ def deploy(job):
         detail = detail.replace("\r", " ").replace("\n", " ")[:240]
         progress(f"{state['message']} — {type(exc).__name__}: {detail}. Check instance {job['id']} "
                  "in Vast. Charges continue. Do not book again.", "error")
-
-
-approval = threading.Event()
 
 
 def rent(data):
@@ -477,6 +579,7 @@ def rent(data):
         detail = str(detail).replace(g.cfg["vast_api_key"], "[redacted]")[:300]
         raise ValueError(f"Vast declined offer {selected['id']}: {detail}")
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
+               vcpus=selected.get("cpu_cores_effective"),
                smb=data["smb"], pair=data["pair"])
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
@@ -543,7 +646,8 @@ def reuse_instance(data):
     if not any(record.get("instance") == instance for record in pref.records()):
         pref.update(instance, started=pref.now(), hardware=hardware, disk=current.get("disk_space"),
                     status="rented", comment="", timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
-    job = {"id": instance, "machine": int(current["machine_id"]), "smb": bool(data.get("smb")),
+    job = {"id": instance, "machine": int(current["machine_id"]),
+           "vcpus": current.get("cpu_cores_effective"), "smb": bool(data.get("smb")),
            "pair": bool(data.get("pair")), "existing": True}
     write(job_path, job)
     begin_existing_run(instance, hardware, data)
@@ -595,9 +699,6 @@ def api(action):
         return state
     with lock:
         try:
-            if action == "approve" and state["stage"] == "verify" and data.get("key") == state["fingerprint"]:
-                approval.set()
-                return {"ok": True}
             if action == "instances":
                 rows = [instance_summary(item) for item in list_instances()]
                 rows.sort(key=lambda item: int(item.get("id") or 0), reverse=True)

@@ -96,7 +96,7 @@ def ssh():
     known = (ROOT / cfg["known_hosts"]).resolve()
     if not known.is_file():
         raise ValueError("Save the verified Windows host key first.")
-    return [ssh_tool("ssh"), "-o", f'UserKnownHostsFile="{known.as_posix()}"',
+    return [ssh_tool("ssh"), "-o", f"UserKnownHostsFile={known.as_posix()}",
             "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
             "-p", str(int(cfg["port"])), "vast@" + host]
 
@@ -264,7 +264,7 @@ def install(prompt=input, trust=None):
         raise ValueError("Invalid port")
     remote = [ssh_tool("ssh"), "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
     if trust:
-        remote[1:1] = ["-o", 'UserKnownHostsFile="' + trust.as_posix() + '"', "-o", "BatchMode=yes"]
+        remote[1:1] = ["-o", "UserKnownHostsFile=" + trust.as_posix(), "-o", "BatchMode=yes"]
     sp.run(remote + ["hostname; lsblk; systemd-detect-virt --vm"], check=True)
     warning = f"ERASE {host}:{port}"
     if prompt(f"All data on this boot disk will be lost. Type {warning}: ") != warning:

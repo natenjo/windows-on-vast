@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.wizard;
 sessionStorage.wizard = token;
 history.replaceState(null, "", "/");
-let entries = [], revision, offers = [], selected, selectedExisting, fingerprint, currentPage = 0, keyPreview = "";
+let entries = [], revision, offers = [], selected, selectedExisting, currentPage = 0, keyPreview = "";
 async function api(action, data = {}) {
   $("error").textContent = "";
   const reply = await fetch("/api/" + action, {method:"POST",
@@ -87,7 +87,7 @@ function renderInstances(list){
         selectedExisting=item.id;selected=null;$("confirmation").value=`DEPLOY ${item.id}`;
         $("confirmLabel").textContent=`Type DEPLOY ${item.id} to erase this VM's system disk and install Windows`;
         $("actionHeading").textContent="03 · Review existing rental";
-        $("actionDescription").textContent=`No new Vast rental will be created. Windows setup will erase the system disk on instance ${item.id} after you verify its SSH host key. Existing data on that disk will be lost.`;
+        $("actionDescription").textContent=`No new Vast rental will be created. Before Windows setup, the wizard checks the Linux CPU topology and Tailscale UDP readiness. It then pins the first SSH host key automatically and erases the system disk on instance ${item.id}. Existing data on that disk will be lost.`;
         $("rent").textContent="Deploy Windows on existing instance";
         $("search").hidden=true;$("options").hidden=false;$("progress").hidden=true;scrollTo(0,0);
       };
@@ -179,7 +179,7 @@ function render(){
       $("confirmation").value = "";
       $("confirmLabel").textContent = `Type RENT ${selected} to confirm`;
       $("actionHeading").textContent="03 · Review and rent";
-      $("actionDescription").textContent="Starts a paid rental. Windows Setup erases the new guest's Linux disk after SSH key approval. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.";
+      $("actionDescription").textContent="Starts a paid rental. Before changing the disk, the wizard checks Linux CPU topology and Tailscale UDP readiness, then pins the first SSH host key automatically. Windows Setup erases the new guest's Linux disk. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.";
       $("rent").textContent="Rent and set up Windows";
       $("search").hidden = true; $("options").hidden = false;
       $("summary").textContent = `Offer ${o.id} · Machine ${o.machine_id} · Host ${o.host_id} · ${o.geolocation} · ${o.gpu_name} · ${o.cpu_name} · ${o.cpu_cores_effective} advertised vCPU · guest CPU topology unknown · ${$("disk").value} GB · ${usd(o.dph_total)}/h total · UDP 41641 mapping requested`;
@@ -244,8 +244,6 @@ async function poll(){
   }
   $("login").hidden = !s.link;
   if(s.link) $("login").href = s.link;
-  fingerprint = s.fingerprint;
-  $("approve").hidden = s.stage !== "verify";
   $("restartSearch").hidden = !["error","destroyed","done"].includes(s.stage);
   const cleanup = $("cleanup");
   cleanup.hidden = s.stage !== "error" || !s.instance;
@@ -253,12 +251,8 @@ async function poll(){
     $("deletePhrase").textContent = "DELETE " + s.instance;
     $("deleteInstance").textContent = "Permanently delete instance " + s.instance;
   }
-  if(["working","verify"].includes(s.stage)) setTimeout(poll, 2500);
+  if(s.stage === "working") setTimeout(poll, 2500);
 }
-$("approve").onclick = async () => {
-  $("approve").hidden = true;
-  await api("approve",{key:fingerprint});
-};
 $("restartSearch").onclick=()=>{$("progress").hidden=true;$("options").hidden=true;$("search").hidden=false;};
 $("deleteInstance").onclick = async () => {
   const instance = $("deletePhrase").textContent.slice("DELETE ".length);
@@ -287,8 +281,13 @@ function historyList(list){
     const o=h.hardware||{};
     title.textContent = new Date(h.started).toLocaleString()+" · "+o.gpu_name+" · Machine "+o.machine_id+" · Host "+(o.host_id ?? "?")+" · "+h.status;
     const info=document.createElement("p");
+    const linux=h.linux_preflight;
+    const tail=h.tailscale_preflight;
+    const linuxSummary=linux ? `Linux preflight: ${linux.cpu_count} CPUs, ${linux.sockets} sockets × ${linux.cores_per_socket} cores × ${linux.threads_per_core} threads` : "";
+    const tailSummary=tail ? `Tailscale preflight: ${tail.assessment}; UDP ${tail.udp_outbound}; Vast mapping ${tail.vast_udp_host_port||"none"}` : "";
     info.textContent = ["Instance "+h.instance, o.geolocation, o.cpu_name, o.cpu_cores_effective+" advertised vCPUs",
       o.gpu_ram+" MB VRAM", h.disk+" GB disk", o.disk_name, h.timezone, h.keyboard,
+      linuxSummary, tailSummary,
       h.windows ? "Windows: "+h.windows.NumberOfLogicalProcessors+" logical CPUs, "+h.windows.NumberOfProcessors+" sockets, "+(h.windows.TotalPhysicalMemory/2**30).toFixed(1)+" GiB RAM" : ""].filter(Boolean).join(" · ");
     const runs=[...(h.runs||[]), ...(h.events?.length?[{run:h.run_number||1,started:h.run_started||h.started,finished:h.finished,status:h.status,events:h.events}]:[])];
     for(const run of runs){
