@@ -1,0 +1,16 @@
+{
+  "vast_api_key": "",
+  "server": "",
+  "port": 22,
+  "known_hosts": "private/known_hosts",
+  "tail_ip": "",
+  "moonlight": "moonlight",
+  "sunshine_user": "vast",
+  "sunshine_password": "",
+  "disk": 100,
+  "ram": 32,
+  "vram": 16,
+  "cores": 8,
+  "download": 500,
+  "upload": 80
+}

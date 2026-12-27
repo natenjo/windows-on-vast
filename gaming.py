@@ -1,0 +1,260 @@
+"""Interactive Vast KVM search and Windows gaming setup. Python 3.10+."""
+import getpass
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess as sp
+import sys
+import time
+
+import requests
+import urllib3
+
+ROOT = Path(__file__).resolve().parent
+PRIVATE = ROOT / "private"
+CONFIG = PRIVATE / "config.json"
+FIELDS = dict(disk="SSD GB", ram="RAM GB", vram="VRAM GB", cores="vCPU",
+              download="Download Mbit/s", upload="Upload Mbit/s")
+
+
+def save():
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    tmp.replace(CONFIG)
+
+
+def ask(key, label):
+    value = input(f"{label} [{cfg[key]}]: ").strip()
+    if value:
+        cfg[key] = int(value) if isinstance(cfg[key], int) else value
+    return cfg[key]
+
+
+def search():
+    if not cfg["vast_api_key"]:
+        cfg["vast_api_key"] = getpass.getpass("Vast API key: ").strip()
+    for key, label in FIELDS.items():
+        if ask(key, label) < (100 if key == "disk" else 0):
+            raise ValueError("Use at least 100 GB SSD and non-negative thresholds.")
+    save()
+    # Vast returns storage_total_cost for allocated_storage, already in USD/hour.
+    query = {"type": "on-demand", "limit": 500, "allocated_storage": cfg["disk"],
+             "order": [["dph_total", "asc"]], "rented": {"eq": False},
+             "rentable": {"eq": True}, "vms_enabled": {"eq": True},
+             "disk_space": {"gte": cfg["disk"]}, "num_gpus": {"eq": 1},
+             "cpu_cores_effective": {"gte": cfg["cores"]},
+             "gpu_ram": {"gte": cfg["vram"] * 1000}, "cpu_ram": {"gte": cfg["ram"] * 1000},
+             "inet_down": {"gte": cfg["download"]}, "inet_up": {"gte": cfg["upload"]}}
+    res = requests.post("https://console.vast.ai/api/v0/bundles/", json=query,
+                        headers={"Authorization": "Bearer " + cfg["vast_api_key"]},
+                        timeout=25, allow_redirects=False)
+    res.raise_for_status()
+    rows = [r for r in res.json()["offers"] if r["vms_enabled"] and
+            r["cpu_cores_effective"] >= cfg["cores"] and r["disk_space"] >= cfg["disk"]]
+    print(f"{len(rows)} KVM offers (max. 500), {cfg['disk']} GB SSD. USD/h, Traffic USD/GB.")
+    print("Offer     CC   GPU                VRAM   RAM vCPU    DL/UL       VM     SSD   Total   In/Out")
+    for i, r in enumerate(sorted(rows, key=lambda x: x["dph_total"])):
+        if i and i % 20 == 0 and input("Next 20? [Y/n] ").lower() == "n":
+            break
+        country = (r.get("geolocation") or "?").split(",")[-1].strip()
+        print(f"{r['id']:9} {country:4} {r['gpu_name']:17} {r['gpu_ram']/1000:4.1f} "
+              f"{r['cpu_ram']/1000:5.1f} {r['cpu_cores_effective']:4.1f} "
+              f"{r['inet_down']:5.0f}/{r['inet_up']:<5.0f} {r['dph_base']:.4f} "
+              f"{r['storage_total_cost']:.4f} {r['dph_total']:.4f} "
+              f"{r['inet_down_cost']:.5f}/{r['inet_up_cost']:.5f}")
+
+
+def ssh():
+    host = str(ipaddress.ip_address(cfg["server"]))
+    known = (ROOT / cfg["known_hosts"]).resolve()
+    if not known.is_file():
+        raise ValueError("Save the verified Windows host key first.")
+    return ["ssh", "-o", f'UserKnownHostsFile="{known.as_posix()}"',
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
+            "-p", str(int(cfg["port"])), "vast@" + host]
+
+
+def guest(script):
+    import base64
+    code = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';" + script
+    encoded = base64.b64encode(code.encode("utf-16le")).decode()
+    return sp.check_output(ssh() + ["powershell -NoProfile -OutputFormat Text -EncodedCommand " + encoded],
+                           text=True, timeout=60).strip()
+
+
+def setup():
+    ask("server", "Public IP")
+    ask("port", "SSH port")
+    ask("known_hosts", "Verified known_hosts file")
+    save()
+    ts = r"& 'C:\Program Files\Tailscale\tailscale.exe' "
+    status = guest("(" + ts + "status --json | ConvertFrom-Json).BackendState")
+    if status != "Running":
+        print(guest("$ErrorActionPreference='Continue';" + ts +
+                    'up --unattended --timeout=8s 2>&1 | % { "$_" }'))
+        input("Sign in in your browser, then press Enter.")
+    cfg["tail_ip"] = str(ipaddress.IPv4Address(guest(ts + "ip -4")))
+    save()
+    if input("Install the SMB shortcut from private/storage.json? [y/N] ").lower() == "y":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            raise ValueError("Install PowerShell 7 locally for SMB setup.")
+        sp.run([shell, "-NoProfile", "-File", str(ROOT / "Configure-Gaming.ps1"),
+                "-Server", cfg["server"], "-Port", str(cfg["port"]),
+                "-KnownHosts", str(ROOT / cfg["known_hosts"])], check=True)
+    if input("Pair Moonlight? [Y/n] ").lower() != "n":
+        pair()
+
+
+def moon(action, *args):
+    return [cfg["moonlight"], action, str(ipaddress.IPv4Address(cfg["tail_ip"])), *args]
+
+
+def pair():
+    ask("moonlight", "Moonlight executable")
+    save()
+    if sp.run(moon("list"), stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=25).returncode == 0:
+        print("Already paired.")
+        return
+    if input("App list unavailable. Start a NEW pairing? [y/N] ").lower() != "y":
+        return
+    # Forward Sunshine only through the verified SSH connection.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    command = ssh()
+    tunnel = sp.Popen(command[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes",
+                                     "-L", f"127.0.0.1:{port}:127.0.0.1:47990", command[-1]])
+    try:
+        for _ in range(60):
+            if tunnel.poll() is not None:
+                raise RuntimeError("SSH tunnel failed")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(.25)
+        else:
+            raise TimeoutError("SSH tunnel")
+        enroll(port)
+    finally:
+        tunnel.terminate()
+        tunnel.wait()
+
+
+def enroll(port):
+    # Sunshine uses a self-signed certificate. The SSH host key authenticates the VM.
+    session = requests.Session()
+    session.trust_env = False
+    session.verify = False
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    def api(path, body=None, headers=None):
+        response = session.request("GET" if body is None else "POST",
+                                   f"https://127.0.0.1:{port}/api/{path}", json=body,
+                                   headers=headers, allow_redirects=False, timeout=15)
+        response.raise_for_status()
+        return response.json()
+
+    if not cfg["sunshine_password"]:
+        cfg["sunshine_password"] = getpass.getpass("Sunshine password (blank for a new installation): ")
+        if not cfg["sunshine_password"]:
+            password = secrets.token_urlsafe(27)
+            cfg["sunshine_password"] = password
+            save()
+            if not api("password", dict(newUsername=cfg["sunshine_user"], newPassword=password,
+                                        confirmNewPassword=password))["status"]:
+                raise RuntimeError("Check Sunshine credentials")
+        save()
+    session.auth = (cfg["sunshine_user"], cfg["sunshine_password"])
+    clients = api("clients/list")["named_certs"]
+    if clients:
+        print("Existing Sunshine clients:", [item.get("name") for item in clients])
+        if input("Only continue for a different client. Continue? [y/N] ").lower() != "y":
+            return
+    token = api("csrf-token")["csrf_token"]
+    # Only approve a fresh request from this machine's Tailscale address.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((cfg["tail_ip"], 47989))
+        local = sock.getsockname()[0]
+    old = {x["id"] for x in api("pin")["pairings"]}
+    pin = str(secrets.randbelow(9000) + 1000)
+    client = sp.Popen(moon("pair", "--pin", pin), stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        for _ in range(20):
+            time.sleep(.6)
+            new = [x for x in api("pin")["pairings"] if x["address"] == local and x["id"] not in old]
+            if len(new) == 1:
+                result = api("pin", dict(pairing_id=new[0]["id"], pin=pin, name=socket.gethostname()),
+                             {"X-CSRF-Token": token})
+                if result["status"]:
+                    break
+                raise RuntimeError("PIN rejected")
+        else:
+            raise TimeoutError("No unique new Moonlight request")
+        try:
+            client.wait(timeout=12)
+        except sp.TimeoutExpired:
+            pass
+    finally:
+        if client.poll() is None:
+            client.terminate()
+            client.wait()
+    sp.run(moon("list"), check=True, timeout=25)
+
+
+def install():
+    """Stage the guest installer only on an explicitly selected fresh Linux VM."""
+    host = str(ipaddress.IPv4Address(input("Fresh Linux guest IP: ").strip()))
+    port = int(input("Direct SSH port: "))
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+    remote = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
+    sp.run(remote + ["hostname; lsblk; systemd-detect-virt --vm"], check=True)
+    warning = f"ERASE {host}:{port}"
+    if input(f"All data on this boot disk will be lost. Type {warning}: ") != warning:
+        return
+    sp.run(remote + ["bash -s -- --erase-linux"], input=(ROOT / "install.sh").read_bytes(), check=True)
+    work = "/var/lib/vast-reinstall"
+    print("Waiting for boot files. To diagnose, check journalctl -u vast-reinstall.")
+    key = sp.check_output(remote + [
+        f"cd {work} && while ! test -f armed; do systemctl is-active --quiet vast-reinstall || exit 1; sleep 3; done; "
+        f"test -f {work}/armed && cat {work}/payload/ssh_host_ed25519_key.pub"
+    ], timeout=1200, text=True).split()
+    if not key or key[0] != "ssh-ed25519":
+        raise ValueError("Missing Windows host key")
+    name = host if port == 22 else f"[{host}]:{port}"
+    path = PRIVATE / f"windows-{host}-{port}.hosts"
+    path.write_text(f"{name} {key[0]} {key[1]}\n", encoding="ascii")
+    cfg.update(server=host, port=port, known_hosts=str(path.relative_to(ROOT)),
+               tail_ip="", sunshine_password="")
+    save()
+    print("Windows host key saved. The next boot will erase Linux.")
+    if input("Reboot into Windows Setup now? [y/N] ").lower() == "y":
+        sp.run(remote + ["systemctl reboot"], check=True)
+        print("Run Configure Windows after installation completes.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    PRIVATE.mkdir(exist_ok=True, mode=0o700)
+    cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
+    if CONFIG.exists():
+        cfg.update(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
+    actions = {"6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
+               "5": lambda: sp.run(moon("stream", "Desktop"))}
+    while True:
+        choice = "4" if sys.argv[1:] == ["ssh"] else input(
+            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  0 Exit > ")
+        if choice == "0":
+            break
+        try:
+            actions[choice]()
+        except (ValueError, KeyError, OSError, RuntimeError, sp.SubprocessError) as error:
+            print("Error:", error)
+        if sys.argv[1:] == ["ssh"]:
+            break
