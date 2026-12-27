@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.wizard;
 sessionStorage.wizard = token;
 history.replaceState(null, "", "/");
-let entries = [], revision, offers = [], selected, fingerprint, currentPage = 0, keyPreview = "";
+let entries = [], revision, offers = [], selected, selectedExisting, fingerprint, currentPage = 0, keyPreview = "";
 async function api(action, data = {}) {
   $("error").textContent = "";
   const reply = await fetch("/api/" + action, {method:"POST",
@@ -17,12 +17,12 @@ const titles = {disk:"SSD size · GB",ram:"Min RAM · GB",vram:"Min VRAM · GB",
   download:"Min down · Mbps",upload:"Min up · Mbps"};
 async function init(){
   const data = await api("init");
-  if(data.stage) return poll();
+  historyList(data.history);
+  refreshInstances();
   for(const [id,items] of [["timezone",data.zones],["keyboard",data.layouts]]){
     for(const text of items) $(id).add(new Option(text,text));
     $(id).value=data[id];
   }
-  historyList(data.history);
   if(data.last) $("notice").textContent = "Last instance: " + data.last + ". Check Vast before renting another.";
   keyPreview = data.key_preview || "";
   $("key").placeholder = data.key ? `Configured · ${keyPreview} · leave blank or enter a replacement` : "Required for search and rental";
@@ -39,7 +39,78 @@ async function init(){
   $("smb").checked = !!data.share;
   $("vhdx").checked = !!data.path && data.vhdx;
   storage();
+  if(data.stage && data.stage !== "idle") return poll();
 }
+async function refreshInstances(){
+  const status=$("instanceStatus"), button=$("refreshInstances");
+  status.textContent="Loading rented instances from Vast…";
+  button.disabled=true;
+  try{
+    const data=await api("instances");
+    renderInstances(data.instances||[]);
+  }catch(error){
+    status.textContent="Could not load rented instances. Check the Wizard API connection, then refresh.";
+    $("error").textContent=error?.message||String(error);
+  }finally{button.disabled=false;}
+}
+function renderInstances(list){
+  const root=$("instanceRows"); root.replaceChildren();
+  $("instanceStatus").textContent=list.length ? `${list.length} rented instance${list.length===1?"":"s"} · prices are current API values` : "No rented instances found.";
+  for(const item of list){
+    const card=document.createElement("article"); card.className="offer";
+    const head=document.createElement("div"); head.className="offer-head";
+    const title=document.createElement("strong"); title.textContent=`Instance ${item.id}`;
+    const status=document.createElement("span"); status.className="badge"; status.textContent=item.actual_status||"status unknown";
+    const ids=document.createElement("span"); ids.className="ids"; ids.textContent=`Machine ${item.machine_id??"?"} · Host ${item.host_id??"?"}`;
+    head.append(title,status,ids); card.append(head);
+    const specs=document.createElement("div"); specs.className="specs";
+    const values=[
+      ["Label",item.label], ["Location",item.geolocation], ["Image",item.image_uuid||"Unknown"],
+      ["GPU",item.gpu_name], ["VRAM",item.gpu_ram?`${(item.gpu_ram/1000).toFixed(1)} GB`:"Unknown"],
+      ["CPU",item.cpu_name], ["vCPU",item.cpu_cores_effective??item.cpu_cores],
+      ["RAM",item.cpu_ram?`${(item.cpu_ram/1000).toFixed(1)} GB`:"Unknown"],
+      ["Disk",item.disk_space?`${item.disk_space} GB`:"Unknown"],
+      ["Total / h",item.dph_total==null?"Unknown":usd(item.dph_total)],
+      ["Traffic in / out per GB",`${usd(item.inet_down_cost)} / ${usd(item.inet_up_cost)}`],
+      ["Address",item.public_ipaddr||"Unknown"]
+    ];
+    for(const [name,value] of values){const row=document.createElement("div");row.className="spec";const key=document.createElement("b");key.textContent=name+":";const val=document.createElement("span");val.textContent=value??"Unknown";row.append(key,val);specs.append(row);}
+    card.append(specs);
+    const actions=document.createElement("div");actions.className="instance-actions";
+    const image=String(item.image_uuid||item.image_name||"").toLowerCase();
+    const isKvm=image.includes("vastai/kvm")||/(^|\/)kvm(?:[:/@]|$)/.test(image);
+    const ssh=(item.ports||{})["22/tcp"]||[];
+    const canDeploy=item.actual_status==="running"&&isKvm&&ssh.length>0&&!!item.public_ipaddr;
+    if(canDeploy){
+      const deploy=document.createElement("button");deploy.textContent="Deploy Windows on this instance";
+      deploy.onclick=()=>{
+        selectedExisting=item.id;selected=null;$("confirmation").value=`DEPLOY ${item.id}`;
+        $("confirmLabel").textContent=`Type DEPLOY ${item.id} to erase this VM's system disk and install Windows`;
+        $("actionHeading").textContent="03 · Review existing rental";
+        $("actionDescription").textContent=`No new Vast rental will be created. Windows setup will erase the system disk on instance ${item.id} after you verify its SSH host key. Existing data on that disk will be lost.`;
+        $("rent").textContent="Deploy Windows on existing instance";
+        $("search").hidden=true;$("options").hidden=false;$("progress").hidden=true;scrollTo(0,0);
+      };
+      actions.append(deploy);
+    }else{
+      const note=document.createElement("small");
+      note.textContent=item.actual_status!=="running"?"Start this instance in Vast before deploying; compute billing resumes then.":!isKvm?"Deploy is disabled because Vast does not identify this as a KVM image.":"Direct TCP SSH port 22 is not mapped.";
+      actions.append(note);
+    }
+    const confirmation=document.createElement("input");confirmation.placeholder=`Type DESTROY ${item.id}`;confirmation.setAttribute("aria-label",`Type DESTROY ${item.id} to confirm`);
+    const destroy=document.createElement("button");destroy.className="alt";destroy.textContent="Destroy rental";
+    destroy.onclick=async()=>{
+      const phrase=`DESTROY ${item.id}`;
+      if(confirmation.value!==phrase){$("error").textContent=`Type ${phrase} in the field first.`;return;}
+      if(!confirm(`Permanently destroy Vast instance ${item.id} and its disk? This cannot be undone.`))return;
+      destroy.disabled=true;
+      try{await api("destroy-instance",{id:item.id,confirmation:confirmation.value});await refreshInstances();historyList((await api("init")).history);const current=await api("status");if(String(current.instance)===String(item.id))await poll();}
+      finally{destroy.disabled=false;}
+    };
+    actions.append(confirmation,destroy);card.append(actions);root.append(card);
+  }
+}
+$("refreshInstances").onclick=refreshInstances;
 function storage(){
   $("storage").disabled = !$("smb").checked;
   $("path").disabled = !$("vhdx").checked;
@@ -104,9 +175,12 @@ function render(){
     const button = document.createElement("button");
     button.textContent = `Offer ${o.id}`;
     button.onclick = () => {
-      selected = o.id;
+      selected = o.id; selectedExisting=undefined;
       $("confirmation").value = "";
       $("confirmLabel").textContent = `Type RENT ${selected} to confirm`;
+      $("actionHeading").textContent="03 · Review and rent";
+      $("actionDescription").textContent="Starts a paid rental. Windows Setup erases the new guest's Linux disk after SSH key approval. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.";
+      $("rent").textContent="Rent and set up Windows";
       $("search").hidden = true; $("options").hidden = false;
       $("summary").textContent = `Offer ${o.id} · Machine ${o.machine_id} · Host ${o.host_id} · ${o.geolocation} · ${o.gpu_name} · ${o.cpu_name} · ${o.cpu_cores_effective} advertised vCPU · guest CPU topology unknown · ${$("disk").value} GB · ${usd(o.dph_total)}/h total · UDP 41641 mapping requested`;
       scrollTo(0,0);
@@ -143,13 +217,13 @@ $("next").onclick = () => { currentPage++; render(); };
 window.addEventListener("resize", () => { if (!$("results").hidden) render(); });
 $("back").onclick = () => { $("search").hidden=false; $("options").hidden=true; };
 $("rent").onclick = async () => {
-  const data = {id:selected, revision, comment:$("comment").value};
+  const data = {id:selectedExisting??selected, revision, comment:$("comment").value};
   for(const id of ["share","user","password","path","confirmation"]) data[id] = $(id).value;
   for(const id of ["smb","vhdx","pair"]) data[id] = $(id).checked;
   $("rent").disabled = $("back").disabled = true;
   try {
     await defaults();
-    await api("rent",data);
+    await api(selectedExisting?"reuse-instance":"rent",data);
     $("password").value = "";
     await poll();
   } finally { $("rent").disabled = $("back").disabled = false; }
@@ -172,11 +246,31 @@ async function poll(){
   if(s.link) $("login").href = s.link;
   fingerprint = s.fingerprint;
   $("approve").hidden = s.stage !== "verify";
+  $("restartSearch").hidden = !["error","destroyed","done"].includes(s.stage);
+  const cleanup = $("cleanup");
+  cleanup.hidden = s.stage !== "error" || !s.instance;
+  if (!cleanup.hidden) {
+    $("deletePhrase").textContent = "DELETE " + s.instance;
+    $("deleteInstance").textContent = "Permanently delete instance " + s.instance;
+  }
   if(["working","verify"].includes(s.stage)) setTimeout(poll, 2500);
 }
 $("approve").onclick = async () => {
   $("approve").hidden = true;
   await api("approve",{key:fingerprint});
+};
+$("restartSearch").onclick=()=>{$("progress").hidden=true;$("options").hidden=true;$("search").hidden=false;};
+$("deleteInstance").onclick = async () => {
+  const instance = $("deletePhrase").textContent.slice("DELETE ".length);
+  if (!confirm(`Permanently delete Vast instance ${instance} and its disk? This cannot be undone.`)) return;
+  $("deleteInstance").disabled = true;
+  try {
+    await api("delete-instance", {confirmation:$("deleteConfirm").value});
+    $("deleteConfirm").value = "";
+    historyList((await api("init")).history);
+    await refreshInstances();
+    await poll();
+  } finally { $("deleteInstance").disabled = false; }
 };
 async function defaults(){
   await api("preferences", {timezone:$("timezone").value, keyboard:$("keyboard").value});
@@ -196,12 +290,18 @@ function historyList(list){
     info.textContent = ["Instance "+h.instance, o.geolocation, o.cpu_name, o.cpu_cores_effective+" advertised vCPUs",
       o.gpu_ram+" MB VRAM", h.disk+" GB disk", o.disk_name, h.timezone, h.keyboard,
       h.windows ? "Windows: "+h.windows.NumberOfLogicalProcessors+" logical CPUs, "+h.windows.NumberOfProcessors+" sockets, "+(h.windows.TotalPhysicalMemory/2**30).toFixed(1)+" GiB RAM" : ""].filter(Boolean).join(" · ");
-    const steps=document.createElement("ol"); steps.className="events";
-    for(const event of h.events||[]){
-      const item=document.createElement("li");
-      const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
-      item.textContent=`${time} · ${event.message}`;
-      steps.append(item);
+    const runs=[...(h.runs||[]), ...(h.events?.length?[{run:h.run_number||1,started:h.run_started||h.started,finished:h.finished,status:h.status,events:h.events}]:[])];
+    for(const run of runs){
+      const runTitle=document.createElement("p");runTitle.className="step-since";
+      runTitle.textContent=`Deployment run ${run.run??"?"} · ${run.status||"unknown"} · ${run.started?new Date(run.started).toLocaleString():"time unknown"}`;
+      const steps=document.createElement("ol");steps.className="events";
+      for(const event of run.events||[]){
+        const item=document.createElement("li");
+        const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
+        item.textContent=`${time} · ${event.message}`;
+        steps.append(item);
+      }
+      box.append(runTitle,steps);
     }
     const note=document.createElement("textarea");
     note.value=h.comment; note.maxLength=2000; note.placeholder="Private comment";
@@ -214,7 +314,7 @@ function historyList(list){
       render();
     };
     note.oninput=()=>button.textContent="Save comment";
-    box.append(title,info,steps,note,button);
+    box.append(title,info,note,button);
     $("entries").append(box);
   }
 }

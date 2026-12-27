@@ -1,5 +1,6 @@
 """Local-only Windows gaming wizard. Start with python wizard.py."""
 import base64
+from datetime import datetime
 import ipaddress
 import json
 import os
@@ -27,6 +28,8 @@ catalog = {}
 revision = None
 state = {"stage": "idle", "message": "", "since": None, "events": []}
 active_instance = None
+active_started = None
+active_run = 1
 root = "http://127.0.0.1:8765"
 
 
@@ -41,9 +44,19 @@ def write(path, data):
 
 
 def init():
+    global state
     os.umask(0o077)
     g.PRIVATE.mkdir(mode=0o700, exist_ok=True)
     g.cfg = read(g.ROOT / "config.example.json") | read(g.CONFIG)
+    job = read(job_path)
+    instance = job.get("id")
+    if instance:
+        record = next((entry for entry in pref.records() if entry.get("instance") == instance), None)
+        if record and record.get("status") == "error":
+            events = record.get("events", [])
+            last = events[-1] if events else {}
+            state = {"stage": "error", "message": last.get("message", f"Deployment {instance} failed."),
+                     "since": last.get("time"), "events": events, "instance": instance}
 
 
 @app.before_request
@@ -78,7 +91,11 @@ def script():
 
 
 def vast(method, url, **kwargs):
-    r = requests.request(method, "https://console.vast.ai/api/v0/" + url,
+    return vast_request(method, "v0", url, **kwargs)
+
+
+def vast_request(method, version, url, **kwargs):
+    r = requests.request(method, f"https://console.vast.ai/api/{version}/" + url,
                          headers={"Authorization": "Bearer " + g.cfg["vast_api_key"]},
                          allow_redirects=False, timeout=30, **kwargs)
     try:
@@ -101,6 +118,28 @@ def vast(method, url, **kwargs):
     return result
 
 
+def list_instances():
+    rows = []
+    after = None
+    while True:
+        params = {"after_token": after} if after else {}
+        page = vast_request("GET", "v1", "instances/", params=params)
+        rows.extend(page.get("instances", []))
+        after = page.get("next_token")
+        if not after:
+            return rows
+        if len(rows) > 5000:
+            raise ValueError("Vast returned too many instance pages; refresh and try again.")
+
+
+def instance_summary(item):
+    keys = ("id", "actual_status", "machine_id", "host_id", "gpu_name", "gpu_ram", "cpu_name",
+            "cpu_cores", "cpu_cores_effective", "cpu_ram", "disk_space", "dph_base",
+            "storage_cost", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total",
+            "inet_down", "inet_up", "public_ipaddr", "ports", "label", "image_uuid", "geolocation")
+    return {key: item.get(key) for key in keys}
+
+
 def quote(row):
     return {key: row.get(key) for key in (
         "id", "machine_id", "host_id", "disk_name", "num_gpus", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores", "cpu_cores_effective",
@@ -119,10 +158,63 @@ def check_offer(row):
 def progress(message, stage="working", **extra):
     global state
     timestamp = pref.now()
-    events = [*state.get("events", []), {"time": timestamp, "stage": stage, "message": message}]
-    state = dict(stage=stage, message=message, since=timestamp, events=events, **extra)
+    event = {"time": timestamp, "stage": stage, "message": message}
+    events = [*state.get("events", []), event]
+    state = dict(stage=stage, message=message, since=timestamp, events=events,
+                 instance=active_instance, **extra)
     if active_instance is not None:
         pref.update(active_instance, events=events)
+        append_deployment_log(active_instance, active_started, event, active_run)
+
+
+def deployment_log_path(instance, run=1):
+    suffix = "" if int(run) == 1 else f"-run-{int(run)}"
+    return g.PRIVATE / "logs" / f"deployment-{int(instance)}{suffix}.log"
+
+
+def append_deployment_log(instance, started, event, run=1):
+    path = deployment_log_path(instance, run)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elapsed_seconds = max(0, int((datetime.fromisoformat(event["time"]) -
+                                  datetime.fromisoformat(started)).total_seconds()))
+    hours, remainder = divmod(elapsed_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    elapsed = f"+{hours:02}:{minutes:02}:{seconds:02}"
+    message = str(event["message"]).replace("\r", " ").replace("\n", " | ")
+    timestamp = ("≈ " if event.get("approximate") else "") + event["time"]
+    with path.open("a", encoding="utf-8", newline="\n") as log:
+        log.write(f"{timestamp} | {elapsed} | {event['stage'].upper()} | {message}\n")
+
+
+def start_deployment_log(instance, started, hardware, run=1):
+    path = deployment_log_path(instance, run)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as log:
+        log.write(f"Windows on Vast deployment {instance} · run {run}\n")
+        log.write(f"Started (UTC): {started}\n")
+        source = hardware.get("id") or f"existing instance {instance}"
+        log.write(f"Offer/source: {source} · Machine: {hardware.get('machine_id')} · Host: {hardware.get('host_id')}\n\n")
+
+
+def begin_existing_run(instance, hardware, data):
+    global active_instance, active_started, active_run, state
+    previous = next((entry for entry in pref.records() if entry.get("instance") == instance), {})
+    runs = list(previous.get("runs", []))
+    if previous.get("events") or previous.get("status") in ("error", "ready", "destroyed"):
+        runs.append({"run": previous.get("run_number", 1),
+                     "started": previous.get("run_started") or previous.get("started"),
+                     "finished": previous.get("finished"), "status": previous.get("status"),
+                     "events": previous.get("events", [])})
+    active_run = max([int(run.get("run", 0)) for run in runs] + [0]) + 1
+    active_instance = instance
+    active_started = pref.now()
+    pref.update(instance, runs=runs, run_number=active_run, run_started=active_started,
+                events=[], finished=None, status="booked", hardware=hardware,
+                disk=hardware.get("disk_space"), comment=data.get("comment", "")[:2000],
+                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
+    state = {"stage": "idle", "message": "", "since": None, "events": [], "instance": instance}
+    start_deployment_log(instance, active_started, hardware, active_run)
+    progress(f"Starting Windows deployment run {active_run} on existing instance {instance}.")
 
 
 def offer_comments_for(row):
@@ -172,14 +264,46 @@ def find_guest(job):
     udp_host_port = int(udp[0]["HostPort"]) if udp else None
     host = str(ipaddress.IPv4Address(item["public_ipaddr"]))
     port = int(ports[0]["HostPort"])
-    raw = sp.check_output(["ssh-keyscan", "-T", "6", "-p", str(port), "-t", "ed25519", host],
-                          timeout=15, stderr=sp.DEVNULL)
-    if not raw.strip():
-        return
     path = g.PRIVATE / f"linux-{job['id']}.hosts"
-    path.write_bytes(raw)
-    fingerprint = sp.check_output(["ssh-keygen", "-lf", str(path)], text=True).split()[1]
+    fingerprint = capture_host_key(host, port, path)
+    if not fingerprint:
+        return
     return host, port, path, fingerprint, udp_host_port
+
+
+def capture_host_key(host, port, path):
+    """Capture the fresh guest's key even if Windows ssh-keyscan cannot agree on KEX."""
+    scan = sp.run(["ssh-keyscan", "-T", "6", "-p", str(port), "-t", "ed25519", host],
+                  capture_output=True, timeout=15)
+    if scan.stdout.strip():
+        path.write_bytes(scan.stdout)
+    else:
+        # ssh-keyscan in some Windows OpenSSH builds aborts when the host offers
+        # sntrup761x25519. A normal SSH handshake can still negotiate curve25519.
+        # Disable all authentication; this only records the host key and cannot log in.
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        result = sp.run([
+            "ssh", "-oBatchMode=yes", "-oConnectTimeout=6",
+            "-oUserKnownHostsFile=" + str(path), "-oGlobalKnownHostsFile=NUL",
+            "-oStrictHostKeyChecking=accept-new", "-oPreferredAuthentications=none",
+            "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
+            "-oKbdInteractiveAuthentication=no", "-oKexAlgorithms=curve25519-sha256",
+            "-p", str(port), "root@" + host, "exit"
+        ], capture_output=True, text=True, timeout=12)
+        diagnostic = (result.stderr or "")
+        if "REMOTE HOST IDENTIFICATION HAS CHANGED" in diagnostic:
+            raise ValueError("The SSH host key changed unexpectedly. Do not approve this host.")
+        if not path.exists() or not path.stat().st_size:
+            if "no matching key exchange method" in diagnostic.lower():
+                raise ValueError("No compatible SSH key-exchange method was negotiated.")
+            return
+    keys = sp.run(["ssh-keygen", "-lf", str(path)], capture_output=True, text=True, timeout=10)
+    if keys.returncode:
+        raise ValueError("The SSH host key could not be parsed.")
+    fingerprints = keys.stdout.splitlines()
+    if not fingerprints or len(fingerprints[0].split()) < 2:
+        raise ValueError("Could not read the SSH host-key fingerprint.")
+    return fingerprints[0].split()[1]
 
 
 def windows_ready():
@@ -246,7 +370,8 @@ def deploy(job):
         host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
         pref.update(job["id"], udp_requested=True, udp_host_port=udp_host_port)
         approval.clear()
-        progress(f"Verify the Linux SSH key for {host}:{port} before erasing this fresh VM: {fingerprint}",
+        target = "existing VM" if job.get("existing") else "fresh VM"
+        progress(f"Verify the Linux SSH key for {host}:{port} before erasing the system disk on this {target}: {fingerprint}",
                  "verify", fingerprint=fingerprint)
         if not approval.wait(1800):
             raise TimeoutError("SSH key confirmation timed out.")
@@ -259,7 +384,12 @@ def deploy(job):
     except Exception as exc:
         pref.update(job["id"], status="error", finished=pref.now())
         # Process arguments and guest output may contain private information.
-        progress(f"{state['message']} — {type(exc).__name__}. Check instance {job['id']} "
+        detail = str(exc)
+        for secret in (g.cfg.get("vast_api_key", ""), read(storage_path).get("Password", "")):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = detail.replace("\r", " ").replace("\n", " ")[:240]
+        progress(f"{state['message']} — {type(exc).__name__}: {detail}. Check instance {job['id']} "
                  "in Vast. Charges continue. Do not book again.", "error")
 
 
@@ -267,7 +397,7 @@ approval = threading.Event()
 
 
 def rent(data):
-    global active_instance, state
+    global active_instance, active_started, active_run, state
     if data.get("revision") != revision:
         raise ValueError("Search again before booking.")
     selected = catalog.get(int(data["id"]))
@@ -306,6 +436,7 @@ def rent(data):
     # Consume the selection before the network call. Never retry a paid PUT.
     catalog.clear()
     active_instance = None
+    active_started = None
     state = {"stage": "idle", "message": "", "since": None, "events": []}
     payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal",
                    runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
@@ -324,18 +455,115 @@ def rent(data):
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
     write(job_path, job)
-    pref.update(job["id"], started=pref.now(), hardware=selected, disk=g.cfg["disk"],
+    started = pref.now()
+    pref.update(job["id"], started=started, hardware=selected, disk=g.cfg["disk"],
                 status="booked", comment=data.get("comment", "")[:2000],
                 timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     active_instance = job["id"]
+    active_started = started
+    active_run = 1
+    state = {"stage": "idle", "message": "", "since": None, "events": []}
+    pref.update(job["id"], run_number=1, run_started=started, runs=[])
+    start_deployment_log(job["id"], started, selected)
     progress(f"Booked instance {job['id']}.")
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
     return state
 
 
+def prepare_storage(data):
+    if not data.get("smb"):
+        return
+    if not (shutil.which("powershell") or shutil.which("pwsh")):
+        raise ValueError("Install PowerShell for SMB setup.")
+    old = read(storage_path)
+    share = data.get("share", "").strip()
+    user = data.get("user", "").strip()
+    password = data.get("password", "")
+    if not password and (share, user) == (old.get("Share"), old.get("Username")):
+        password = old.get("Password")
+    if not re.fullmatch(r"\\\\[^\\]+\\.+", share) or not user or not password:
+        raise ValueError("Enter a UNC share, username and password. Changed shares require a password.")
+    if data.get("vhdx") and not re.fullmatch(r"H:\\.+\.vhdx", data.get("path", ""), re.I):
+        raise ValueError("Expected H:\\path\\disk.vhdx")
+    write(storage_path, dict(Share=share, Username=user, Password=password,
+                             Vhdx=data.get("path", ""), MountVhdx=bool(data.get("vhdx"))))
+
+
+def reuse_instance(data):
+    global active_instance, active_started, state
+    instance = int(data.get("id", 0))
+    if state.get("stage") in ("working", "verify"):
+        raise ValueError("A deployment is already running. Wait for it to finish first.")
+    if data.get("confirmation") != f"DEPLOY {instance}":
+        raise ValueError(f"Type DEPLOY {instance} to confirm this existing rental.")
+    current = next((item for item in list_instances() if int(item.get("id", -1)) == instance), None)
+    if not current:
+        raise ValueError(f"Instance {instance} is no longer present in your Vast account.")
+    if current.get("actual_status") != "running":
+        raise ValueError("This instance is not running. Start it in Vast first; compute charges resume when it starts.")
+    image = str(current.get("image_uuid") or current.get("image_name") or "").lower()
+    if not ("vastai/kvm" in image or re.search(r"(?:^|/)kvm(?:[:/@]|$)", image)):
+        raise ValueError("The API does not identify this instance as a Vast KVM image. Deployment is blocked to protect its disk.")
+    ports = current.get("ports") or {}
+    ssh_ports = ports.get("22/tcp") or []
+    if not ssh_ports or not current.get("public_ipaddr"):
+        raise ValueError("This KVM instance has no directly mapped SSH port. Add a TCP 22 mapping in Vast first.")
+    if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
+        raise ValueError("Install OpenSSH first.")
+    if data.get("pair") and not shutil.which(g.cfg["moonlight"]):
+        raise ValueError("Set the Moonlight executable path in private/config.json.")
+    prepare_storage(data)
+    hardware = instance_summary(current) | {"offer_id": None}
+    if not any(record.get("instance") == instance for record in pref.records()):
+        pref.update(instance, started=pref.now(), hardware=hardware, disk=current.get("disk_space"),
+                    status="rented", comment="", timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
+    job = {"id": instance, "machine": int(current["machine_id"]), "smb": bool(data.get("smb")),
+           "pair": bool(data.get("pair")), "existing": True}
+    write(job_path, job)
+    begin_existing_run(instance, hardware, data)
+    threading.Thread(target=deploy, args=(job,), daemon=True).start()
+    return state
+
+
+def destroy_instance(action, data):
+    global state
+    instance = int(data.get("id") or state.get("instance") or 0)
+    if not instance:
+        raise ValueError("No instance ID was provided.")
+    if action == "delete-instance":
+        if state.get("stage") != "error" or state.get("instance") != instance:
+            raise ValueError("Only the failed deployment instance can be deleted here.")
+        phrase = f"DELETE {instance}"
+    else:
+        phrase = f"DESTROY {instance}"
+    if data.get("confirmation") != phrase:
+        raise ValueError(f"Type {phrase} to permanently destroy this instance.")
+    if active_instance == instance and state.get("stage") in ("working", "verify"):
+        raise ValueError("Wait for this deployment to finish before destroying its instance.")
+    current = next((item for item in list_instances() if int(item.get("id", -1)) == instance), None)
+    if not current:
+        raise ValueError("Vast no longer lists this instance; no delete request was sent.")
+    result = vast("DELETE", f"instances/{instance}/")
+    if not result.get("success"):
+        raise ValueError("Vast did not confirm instance deletion. Check the Vast instance list.")
+    finished = pref.now()
+    event = {"time": finished, "stage": "destroyed",
+             "message": f"Instance {instance} was permanently deleted through the Wizard."}
+    record = next((entry for entry in pref.records() if entry.get("instance") == instance), None)
+    if record:
+        events = [*record.get("events", []), event]
+        pref.update(instance, status="destroyed", finished=finished, events=events)
+        append_deployment_log(instance, record.get("run_started") or record.get("started") or finished,
+                              event, record.get("run_number", 1))
+    if state.get("instance") == instance:
+        state = {"stage": "destroyed", "message": event["message"], "since": finished,
+                 "events": [*(record or {}).get("events", []), event], "instance": instance}
+    return {"ok": True, "instance": instance}
+
+
 @app.post("/api/<action>")
 def api(action):
-    global revision
+    global revision, state
     data = request.get_json()
     if action == "status":
         return state
@@ -344,6 +572,14 @@ def api(action):
             if action == "approve" and state["stage"] == "verify" and data.get("key") == state["fingerprint"]:
                 approval.set()
                 return {"ok": True}
+            if action == "instances":
+                rows = [instance_summary(item) for item in list_instances()]
+                rows.sort(key=lambda item: int(item.get("id") or 0), reverse=True)
+                return {"instances": rows}
+            if action == "reuse-instance":
+                return reuse_instance(data)
+            if action in ("delete-instance", "destroy-instance"):
+                return destroy_instance(action, data)
             if state["stage"] in ("verify", "working"):
                 return state
             if action == "comment":
@@ -357,7 +593,7 @@ def api(action):
                 return {"ok":True}
             if action == "init":
                 st = read(storage_path)
-                return dict(history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
+                return dict(stage=state.get("stage"), history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
                             timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
@@ -392,6 +628,8 @@ def api(action):
         except (ValueError, KeyError, OSError) as exc:
             if action == "rent" and state["stage"] == "working" and active_instance is None:
                 progress(f"Rental was not confirmed: {exc}", "error")
+            if action == "delete-instance":
+                return {"error": str(exc)}, 400
             return {"error":str(exc)}, 400
 
 
