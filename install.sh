@@ -1,6 +1,22 @@
 #!/bin/bash
 # SPDX-License-Identifier: ISC
 # License: https://github.com/reindertpelsma/windows-on-vast/blob/main/LICENSE
+#
+# Windows gaming setup for a fresh Vast.ai KVM guest
+#
+# Run with --render-only DIRECTORY to inspect the generated scripts.
+# Run as root with --erase-linux to prepare the guest for Windows.
+# The next reboot starts the installer and erases the entire Linux boot disk.
+#
+# The Linux worker prepares WinPE and prints the future Windows SSH host key.
+# Save that key before rebooting. Follow the worker with:
+#   journalctl -fu vast-reinstall
+#
+# Windows installs SSH, the NVIDIA driver, Tailscale, Sunshine and Moonlight
+# through a scheduled task. See C:\ProgramData\VastWindows\setup.log and
+# state.json for progress. Windows Update is configured for manual use.
+
+# --- 1. Check the execution mode and prepare private working directories ---
 set -Eeuo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -21,6 +37,8 @@ else
 fi
 mkdir -p "$work/payload"
 chmod 700 "$work" "$work/payload"
+# --- 2. Linux worker: preserve SSH access and prepare Windows Setup ---
+# Write the worker to disk so systemd can run it independently of this SSH shell.
 cat >"$work/worker.sh" <<'WORKER'
 #!/bin/bash
 set -Eeuo pipefail
@@ -33,6 +51,8 @@ flock -n 8 || exit 0
 [[ ! -e started ]] || exit 0
 trap 'echo "FAILED line $LINENO; see journalctl -u vast-reinstall" >&2' ERR
 [[ $EUID == 0 ]]
+# Wait for Vast to finish configuring SSH. The Windows guest will reuse the
+# authorized public keys and the same internal SSH port as this Linux guest.
 ready=false
 for ((i=0; i<150; i++)); do
   if [[ -s /root/.ssh/authorized_keys ]] && ssh-keygen -lf /root/.ssh/authorized_keys >/dev/null 2>&1 &&
@@ -46,6 +66,8 @@ $ready || { echo 'SSH/keys unavailable.' >&2; exit 1; }
 touch started
 apt-get -o DPkg::Lock::Timeout=300 update
 apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends git ca-certificates curl python3
+# Export the active SSH port and public keys for the Windows bootstrap.
+# The parser rejects key options it cannot translate into Windows OpenSSH.
 sshd -T >sshd-effective.txt
 python3 - <<'PY'
 import json, pathlib, re, subprocess, tempfile
@@ -68,6 +90,8 @@ port = ports.pop()
 (p/'authorized_keys').write_text('\n'.join(keys) + '\n')
 PY
 port=$(python3 -c 'import json; print(json.load(open("payload/inventory.json"))["ssh"]["port"])')
+# Resolve the boot disk from the mounted root partition. This is the disk that
+# Windows Setup will erase. Check disk capacity and Linux staging space first.
 root_part=$(findmnt -nro SOURCE /)
 [[ -b $root_part && $(lsblk -dnro TYPE "$root_part") == part ]]
 disk=/dev/$(lsblk -nro PKNAME "$root_part")
@@ -75,6 +99,8 @@ disk=/dev/$(lsblk -nro PKNAME "$root_part")
 [[ $(blockdev --getsize64 "$disk") -ge 100000000000 ]]
 [[ $(df -B1 --output=avail / | tail -1) -ge 2147483648 ]]
 echo "Erasing $disk."
+# Fetch the exact upstream installer revision the patcher expects.
+# Stage the Windows OpenSSH installer before the Linux filesystem is erased.
 upstream=80c3d5e175f39c2d2bbd267cd583842140154140
 git init upstream
 git -C upstream fetch --depth=1 https://github.com/bin456789/reinstall.git "$upstream"
@@ -82,6 +108,7 @@ git -C upstream checkout --detach FETCH_HEAD
 curl --fail --location --proto '=https' --proto-redir '=https' --retry 5 --connect-timeout 30 \
   -o payload/OpenSSH-Win64.msi https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.0.0.0p2-Preview/OpenSSH-Win64-v10.0.0.0.msi
 printf '%s  %s\n' ddec9c53864280759cf9f74791cefd387100e3946aa849a1c138a4ed1b96b7d9 payload/OpenSSH-Win64.msi | sha256sum -c -
+# Generate the Windows host key in advance for authenticated SSH after reboot.
 ssh-keygen -q -t ed25519 -N '' -f payload/ssh_host_ed25519_key
 echo 'Save this WINDOWS SSH HOST KEY before reboot:'
 cat payload/ssh_host_ed25519_key.pub
@@ -92,10 +119,15 @@ printf '%s\r\n' '@echo off' 'powershell.exe -NoProfile -NonInteractive -Executio
 bash reinstall.sh windows --image-name 'Windows 11 Enterprise LTSC 2024 Evaluation' \
   --iso 'https://go.microsoft.com/fwlink/?linkid=2289029&clcid=0x409&culture=en-us&country=us' \
   --username vast --ssh-key "$PWD/payload/authorized_keys" --ssh-port "$port" --target-disk "$disk" </dev/null
+# The boot files are ready. Keep Linux online so the operator can save the
+# Windows host key before choosing when to reboot.
 touch armed
 sync
 echo "Ready. Copy the Windows host key, then reboot with systemctl reboot."
 WORKER
+# --- 3. Patch the pinned WinPE workflow ---
+# Embed the SSH inventory and Windows bootstrap in the temporary installer.
+# The patcher stops if an upstream hook is missing or appears more than once.
 cat >"$work/patch.py" <<'PATCHER'
 import pathlib, subprocess, sys
 source, work = map(pathlib.Path, sys.argv[1:])
@@ -108,6 +140,7 @@ def once(text, old, new):
     return text.replace(old, new, 1)
 front = load('reinstall.sh')
 trans = load('trans.sh')
+# Pin the secondary downloads too, then add public-key provisioning for Windows.
 base = 'https://raw.githubusercontent.com/bin456789/reinstall/'
 front = once(front, 'confhome='+base+'main', 'confhome='+base+revision)
 front = once(front, 'confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main', 'confhome_cn=')
@@ -124,6 +157,7 @@ front = once(front, '        cat <<<"$ssh_keys" >$initrd_dir/configs/ssh_keys', 
 front = once(front, '    curl -Lo $initrd_dir/trans.sh $confhome/trans.sh', '''    cp "$VAST_REINSTALL_WORK/trans.sh" "$initrd_dir/trans.sh"
     mkdir -p "$initrd_dir/configs/vast-windows"
     cp -a "$VAST_REINSTALL_WORK/payload/." "$initrd_dir/configs/vast-windows/"''')
+# Place the payload on the Windows disk and register it with the installer.
 trans = once(trans, '    if $use_gpo; then\n', '''    vast_dir=$(get_path_in_correct_case "$os_dir/ProgramData/VastWindows")
     mkdir -p "$vast_dir"
     cp -r /configs/vast-windows/. "$vast_dir/"
@@ -138,11 +172,14 @@ trans = once(trans, '    use_default_rdp_port=$(is_need_change_rdp_port && echo 
 (work/'reinstall.sh').write_text(front)
 (work/'trans.sh').write_text(trans)
 PATCHER
+# --- 4. Windows bootstrap: install software and record progress ---
+# This payload runs as SYSTEM. The scheduled task resumes after a reboot.
 cat >"$work/payload/bootstrap.ps1" <<'POWERSHELL'
 param([switch]$Register)
 $ErrorActionPreference = 'Stop'
 $root = 'C:\ProgramData\VastWindows'
 Set-Location $root
+# Native installers need explicit exit-code and timeout handling in PowerShell.
 function Run($file, [string[]]$arguments, $success = @(0), $seconds = 3600) {
   $p = New-Object Diagnostics.Process
   $p.StartInfo.FileName = $file
@@ -160,6 +197,8 @@ function Run($file, [string[]]$arguments, $success = @(0), $seconds = 3600) {
     return $code
   } finally { $p.Dispose() }
 }
+# Record each completed stage. Write to a temporary file before replacing the
+# state file so a later run can continue from the last recorded stage.
 function Save {
   $state | ConvertTo-Json -Depth 6 | Set-Content state.tmp -Encoding UTF8
   Move-Item state.tmp state.json -Force
@@ -169,6 +208,8 @@ function Reboot {
   $state.reboots++; Save
   $null = Run shutdown.exe @('/r','/t','30','/c','Vast Windows GPU setup')
 }
+# The package list below pins versions. Where a SHA-256 digest is provided it is
+# checked before the payload is used. NVIDIA and Tailscale use vendor signatures.
 function Download($name) {
   $row = Get-Content packages.txt | Where-Object { $_.StartsWith("$name ") }
   $file, $hash, $url = $row -split ' '
@@ -187,6 +228,7 @@ function VendorSignature($file, $vendor) {
     throw "Invalid vendor signature: $file"
   }
 }
+# Windows Setup calls this mode once to register the startup task and start it.
 if ($Register) {
   $null = Run icacls.exe @($root,'/inheritance:r','/grant:r','*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F')
   $action = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $root\bootstrap.ps1"
@@ -210,6 +252,8 @@ try {
   New-Item "$update\AU" -Force | Out-Null
   New-ItemProperty "$update\AU" -Name NoAutoUpdate -Value 1 -PropertyType DWord -Force | Out-Null
   New-ItemProperty $update -Name ExcludeWUDriversInQualityUpdate -Value 1 -PropertyType DWord -Force | Out-Null
+  # Install and configure OpenSSH first so the operator can inspect later
+  # stages remotely. Keep inbound SSH blocked until public-key login is ready.
   if (!$state.ssh) {
     Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
     if (!(Get-NetFirewallRule -Name VastSSHGuard -ErrorAction SilentlyContinue)) {
@@ -254,12 +298,14 @@ Subsystem sftp sftp-server.exe
     $null = Run powercfg.exe @('/change','standby-timeout-ac','0')
     $state.ssh=$true; Save
   }
+  # Allow networking to settle before starting the larger package downloads.
   for ($i=0; $i -lt 90; $i++) {
     if ((Get-Service sshd).Status -eq 'Running' -and (Get-NetTCPConnection -State Listen -LocalPort ([int]$cfg.ssh.port) -ErrorAction SilentlyContinue) -and (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) { break }
     Start-Sleep 2
   }
   if ($i -eq 90) { throw 'Network/SSH unavailable' }
   if ((Get-PSDrive C).Free -lt 15GB) { throw 'GPU setup needs 15 GiB free' }
+  # Install the GeForce display driver and record whether a reboot is needed.
   if (!$state.driver) {
     $driver = Download nvidia.exe
     VendorSignature $driver NVIDIA
@@ -272,6 +318,8 @@ Subsystem sftp sftp-server.exe
     $state.driver=$true; Save
     if ($code -eq 1) { Reboot; exit }
   }
+  # Install the network client and the streaming host. Tailnet authorization
+  # and Sunshine pairing are completed separately after installation.
   if (!$state.tailscale) {
     $msi = Download tailscale.msi
     VendorSignature $msi Tailscale
@@ -283,6 +331,8 @@ Subsystem sftp sftp-server.exe
     $null = Run msiexec.exe @('/i',$msi,'/qn','/norestart') @(0,3010)
     $state.sunshine=$true; Save
   }
+  # Keep a portable Moonlight client on the guest with a Start menu shortcut.
+  # To stream from the guest, pair Moonlight on the viewing device with Sunshine.
   if (!$state.moonlight) {
     $zip = Download moonlight.zip
     Expand-Archive -LiteralPath $zip -DestinationPath "$env:ProgramFiles\Moonlight" -Force
@@ -295,6 +345,7 @@ Subsystem sftp sftp-server.exe
     $shortcut.Save()
     $state.moonlight=$true; Save
   }
+  # Check the driver version and PCI display devices before marking setup complete.
   $smi = "$env:windir\System32\nvidia-smi.exe"
   if (!(Test-Path $smi)) { $smi = "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe" }
   $rows = @(& $smi --query-gpu=uuid,name,driver_version --format=csv,noheader)
@@ -313,6 +364,8 @@ Subsystem sftp sftp-server.exe
   exit 1
 } finally { Stop-Transcript | Out-Null }
 POWERSHELL
+# --- 5. Package versions, integrity data and launch ---
+# Columns: local filename, SHA-256 (or '-' for vendor signature), download URL.
 cat >"$work/payload/packages.txt" <<'PACKAGES'
 nvidia.exe - https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe
 tailscale.msi - https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi
@@ -321,6 +374,7 @@ moonlight.zip 6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf h
 7zr.exe ad4c82fadcbdf93c03b4fc440f300509c7d60c5c2f4d183e35d9d70d6957037d https://github.com/ip7z/7zip/releases/download/26.03/7zr.exe
 PACKAGES
 chmod 700 "$work/worker.sh"
+# Render mode stops here. Deployment queues the worker and returns to the shell.
 $render_only && exit 0
 systemd-run --no-block --unit=vast-reinstall \
     --property=StandardOutput=journal+console --property=StandardError=journal+console \
