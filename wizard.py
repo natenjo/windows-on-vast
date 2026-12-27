@@ -165,6 +165,49 @@ def ssh_tool(name):
     return g.ssh_tool(name)
 
 
+def registered_guest_ssh_key():
+    """Find a local SSH public key already registered in Vast for the KVM guest."""
+    registered = vast("GET", "ssh/")
+    if isinstance(registered, dict):
+        registered = (registered.get("ssh_keys") or registered.get("keys") or
+                      registered.get("results") or [])
+    registered_keys = {}
+    for row in registered if isinstance(registered, list) else []:
+        key = str(row.get("public_key") or "").strip()
+        parts = key.split()
+        if len(parts) >= 2:
+            registered_keys[" ".join(parts[:2])] = key
+
+    candidates = []
+    ssh_dir = Path.home() / ".ssh"
+    for path in sorted(ssh_dir.glob("*.pub")):
+        if not path.with_suffix("").is_file():
+            continue
+        try:
+            candidates.append(path.read_text(encoding="utf-8-sig").strip())
+        except OSError:
+            continue
+    ssh_add = shutil.which("ssh-add")
+    if ssh_add:
+        try:
+            agent = sp.run([ssh_add, "-L"], capture_output=True, text=True,
+                           timeout=5, check=False)
+            if agent.returncode == 0:
+                candidates = [line.strip() for line in agent.stdout.splitlines()] + candidates
+        except (OSError, sp.SubprocessError):
+            pass
+
+    for candidate in candidates:
+        parts = candidate.split()
+        normalized = " ".join(parts[:2]) if len(parts) >= 2 else ""
+        if normalized in registered_keys:
+            return registered_keys[normalized]
+    raise ValueError(
+        "No local SSH public key matches a key registered in Vast. Add the public key "
+        "used by this computer to Vast before renting; no rental request was sent."
+    )
+
+
 def quote(row):
     return {key: row.get(key) for key in (
         "id", "machine_id", "host_id", "disk_name", "num_gpus", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores", "cpu_cores_effective",
@@ -710,8 +753,9 @@ def deploy(job):
         progress(f"Linux runtime preflight: {summary}.")
         if not environment["compatible"]:
             raise RuntimeError(
-                "Vast connected SSH to a Docker container instead of a full KVM guest. "
-                "The Windows installer requires a KVM guest with systemd. "
+                "SSH reached the KVM image's outer Docker container instead of its Ubuntu guest. "
+                "This indicates that image startup or port forwarding did not expose the guest; "
+                "it does not by itself prove that the host lacks KVM support. "
                 "No Tailscale packages were installed and the disk was not changed. "
                 f"Detected: {summary}."
             )
@@ -793,12 +837,20 @@ def rent(data):
     active_instance = None
     active_started = None
     state = {"stage": "idle", "message": "", "since": None, "events": []}
-    # Create directly: the previously referenced saved template is marked vm=false
-    # in Vast's template API. Avoid applying that template to this request. All
-    # required image, network and launch fields are set explicitly below.
-    payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal", vm=True,
-                   runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
-                   env={"-p 41641:41641/udp": "1"})
+    # The KVM image boots its Ubuntu guest from its own ENTRYPOINT
+    # (/root/kaalia-vm-supervisor). Vast's ssh_direct runtype replaces that
+    # ENTRYPOINT with generic container SSH startup, so SSH lands in Docker.
+    # Preserve the image ENTRYPOINT and explicitly forward SSH and Tailscale UDP
+    # through the KVM supervisor to the guest. In args mode, pass the matching
+    # account SSH key explicitly so the supervisor can add it to the guest.
+    # The offer search already requires vms_enabled; do not use Vast's separate
+    # vm=true create flag for this image.
+    guest_ssh_key = registered_guest_ssh_key()
+    payload = dict(client_id="me", image="docker.io/vastai/kvm:ubuntu_terminal",
+                   runtype="args", args_str="", disk=g.cfg["disk"],
+                   label="Windows Gaming",
+                   env={"-p 22:22": "1", "-p 41641:41641/udp": "1",
+                        "SSH_PUBLIC_KEY": guest_ssh_key})
     progress("Submitting the rental request. Do not retry until Vast confirms the result.")
     result = vast("PUT", f"asks/{selected['id']}/", json=payload)
     if not result.get("success") or not result.get("new_contract"):
@@ -810,15 +862,18 @@ def rent(data):
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
                host_id=selected.get("host_id"),
                vcpus=selected.get("cpu_cores_effective"),
-               smb=data["smb"], pair=data["pair"], vm_requested=True)
+               smb=data["smb"], pair=data["pair"], kvm_guest_required=True)
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
     write(job_path, job)
     started = pref.now()
     pref.update(job["id"], started=started, hardware=selected, disk=g.cfg["disk"],
                 status="booked", comment=data.get("comment", "")[:2000],
-                vm_requested=True,
-                create_config={"vm": True, "image": "vastai/kvm:ubuntu_terminal",
+                kvm_guest_required=True,
+                create_config={"image": "docker.io/vastai/kvm:ubuntu_terminal",
+                               "runtype": "args", "args_str": "",
+                               "ports": ["22/tcp", "41641/udp"],
+                               "guest_ssh_key_injected": True,
                                "template_hash_id": None},
                 timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     active_instance = job["id"]
@@ -827,7 +882,7 @@ def rent(data):
     state = {"stage": "idle", "message": "", "since": None, "events": []}
     pref.update(job["id"], run_number=1, run_started=started, runs=[])
     start_deployment_log(job["id"], started, selected)
-    progress(f"Booked instance {job['id']} with a direct KVM VM request (vm=true; no saved template).")
+    progress(f"Booked instance {job['id']} with the KVM entrypoint preserved, registered SSH key passed to the guest, and guest SSH/Tailscale UDP forwarded.")
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
     return state
 
