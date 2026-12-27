@@ -3,6 +3,16 @@ const token = location.hash.slice(1) || sessionStorage.wizard;
 sessionStorage.wizard = token;
 history.replaceState(null, "", "/");
 let entries = [], revision, offers = [], selected, selectedExisting, currentPage = 0, keyPreview = "";
+let lastStatusResponseAt = 0;
+function updateStatusFreshness(){
+  const label=$("statusUpdated");
+  if(!label)return;
+  if(!lastStatusResponseAt){label.textContent="Waiting for the first status response from the Wizard server…";return;}
+  const age=Math.max(0,Math.floor((Date.now()-lastStatusResponseAt)/1000));
+  const elapsed=age<2?"just now":age<60?`${age}s ago`:`${Math.floor(age/60)}m ${age%60}s ago`;
+  label.textContent=`Last status response from the Wizard server: ${new Date(lastStatusResponseAt).toLocaleString()} · ${elapsed}`;
+}
+setInterval(updateStatusFreshness,1000);
 async function api(action, data = {}) {
   $("error").textContent = "";
   const reply = await fetch("/api/" + action, {method:"POST",
@@ -312,7 +322,17 @@ $("rent").onclick = async () => {
 async function poll(){
   $("search").hidden = $("options").hidden = true;
   $("progress").hidden = false;
-  const s = await api("status");
+  let s;
+  try{
+    s = await api("status");
+    lastStatusResponseAt=Date.now();
+    updateStatusFreshness();
+  }catch(error){
+    $("error").textContent=error?.message||String(error);
+    updateStatusFreshness();
+    if(!$("progress").hidden)setTimeout(poll,5000);
+    return;
+  }
   $("message").textContent = s.message;
   $("stepSince").textContent = s.since ? "This step started: " + new Date(s.since).toLocaleString() : "";
   const steps=$("events");

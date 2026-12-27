@@ -62,6 +62,11 @@ def init():
             last = events[-1] if events else {}
             state = {"stage": "error", "message": last.get("message", f"Deployment {instance} failed."),
                      "since": last.get("time"), "events": events, "instance": instance}
+        elif record and record.get("status") == "destroyed":
+            events = record.get("events", [])
+            last = events[-1] if events else {}
+            state = {"stage": "destroyed", "message": last.get("message", f"Instance {instance} was destroyed."),
+                     "since": last.get("time"), "events": events, "instance": instance}
         elif record and record.get("status") == "booked" and job.get("existing"):
             if job.get("vcpus") is None:
                 job["vcpus"] = (record.get("hardware") or {}).get("cpu_cores_effective")
@@ -588,6 +593,16 @@ def find_guest(job):
     all_ports = item.get("ports") or {}
     ports = all_ports.get("22/tcp")
     if item["actual_status"] != "running" or not ports:
+        # A newly rented contract can occasionally be returned stopped despite
+        # requesting a running initial state. Start it once, then keep polling.
+        if (not job.get("existing") and item.get("intended_status") == "stopped" and
+                not job.get("start_requested")):
+            result = vast("PUT", f"instances/{job['id']}/", json={"state": "running"})
+            if not result.get("success"):
+                raise RuntimeError(f"Vast could not start newly rented instance {job['id']}.")
+            job["start_requested"] = True
+            write(job_path, job)
+            progress("Vast returned the new rental stopped; requested its start and am waiting for SSH.")
         return
     udp = all_ports.get("41641/udp") or []
     udp_host_port = int(udp[0]["HostPort"]) if udp else None
@@ -1024,7 +1039,7 @@ def rent(data):
     guest_ssh_key = registered_guest_ssh_key()
     payload = dict(client_id="me", image="docker.io/vastai/kvm:ubuntu_terminal",
                    runtype="args", args_str="", disk=g.cfg["disk"],
-                   label="Windows Gaming",
+                   label="Windows Gaming", target_state="running",
                    env={"-p 22:22": "1", "-p 41641:41641/udp": "1",
                         "SSH_PUBLIC_KEY": guest_ssh_key})
     progress("Submitting the rental request. Do not retry until Vast confirms the result.")
@@ -1048,6 +1063,7 @@ def rent(data):
                 kvm_guest_required=True,
                 create_config={"image": "docker.io/vastai/kvm:ubuntu_terminal",
                                "runtype": "args", "args_str": "",
+                               "target_state": "running",
                                "ports": ["22/tcp", "41641/udp"],
                                "guest_ssh_key_injected": True,
                                "template_hash_id": None},
