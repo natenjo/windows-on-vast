@@ -15,6 +15,7 @@
 # Windows installs SSH, the NVIDIA driver, Tailscale, Sunshine and Moonlight
 # through a scheduled task. See C:\ProgramData\VastWindows\setup.log and
 # state.json for progress. Windows Update is configured for manual use.
+# After completion, run Configure-Gaming.ps1 locally for storage and Tailscale.
 
 # --- 1. Check the execution mode and prepare private working directories ---
 set -Eeuo pipefail
@@ -309,14 +310,12 @@ Subsystem sftp sftp-server.exe
   if (!$state.driver) {
     $driver = Download nvidia.exe
     VendorSignature $driver NVIDIA
-    $extractor = Download 7zr.exe
-    $null = Run $extractor @('x','-y',"-o$root\driver",$driver) @(0) 900
-    VendorSignature "$root\driver\setup.exe" NVIDIA
-    $code = Run "$root\driver\setup.exe" @('-s','-n','Display.Driver') @(0,1)
+    # The signed NVIDIA package includes its own silent installer.
+    $code = Run $driver @('-s','-n','Display.Driver') @(0,1,3010)
     $service = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
     if ($service.Type -ne 1 -or $service.ImagePath -notmatch 'nvlddmkm\.sys') { throw 'NVIDIA driver not registered' }
     $state.driver=$true; Save
-    if ($code -eq 1) { Reboot; exit }
+    if ($code -in 1,3010) { Reboot; exit }
   }
   # Install the network client and the streaming host. Tailnet authorization
   # and Sunshine pairing are completed separately after installation.
@@ -371,7 +370,6 @@ nvidia.exe - https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-
 tailscale.msi - https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi
 sunshine.msi 1d7fed8beecd5889dc7ff14cf9f42d6d38f37c3066c13c6c2a5f4e91847e0ccf https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi
 moonlight.zip 6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip
-7zr.exe ad4c82fadcbdf93c03b4fc440f300509c7d60c5c2f4d183e35d9d70d6957037d https://github.com/ip7z/7zip/releases/download/26.03/7zr.exe
 PACKAGES
 chmod 700 "$work/worker.sh"
 # Render mode stops here. Deployment queues the worker and returns to the shell.

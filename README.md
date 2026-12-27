@@ -33,3 +33,28 @@ ssh -N -L 47990:127.0.0.1:47990 -p PUBLIC_SSH_PORT vast@PUBLIC_IP
 Open [the Sunshine web interface](https://localhost:47990), set the Sunshine credentials, then add the VM's Tailscale IP in your local Moonlight client. Enter Moonlight's PIN in Sunshine. Successful streaming requires a Windows display that Sunshine can capture.
 
 Windows activation and a purchased license are outside the installer. See [LICENSE](LICENSE). Upstream and downloaded software retain their licenses.
+
+## Personal storage and optional Tailscale enrollment
+
+After Windows setup, run the following on your own PC in PowerShell from this checkout.
+Create the private file once and edit it as UTF-8 JSON. Escape backslashes as in the example.
+
+```powershell
+New-Item -ItemType Directory private -Force
+Copy-Item storage.example.json private/storage.json
+notepad private/storage.json
+.\Configure-Gaming.ps1 -Server PUBLIC_IP -Port PUBLIC_SSH_PORT -KnownHosts PATH_TO_PINNED_HOSTS
+```
+
+The ignored private directory stays local. The script uploads the plaintext storage settings over SSH
+to the VM, where vast, Administrators and SYSTEM can read them. Protect both copies.
+Run the command again to update settings. Disconnect old mappings first if changing servers.
+
+For unattended Tailscale enrollment, optionally save a fresh single-use auth key as plain text
+in private/tailscale.key and append -JoinTailscale to the command. The guest removes the key file
+after the enrollment attempt. Delete the local copy after use. Otherwise use the browser flow above.
+
+On the Windows desktop, double-click **Hetzner H + S** and accept the administrator prompt.
+H: is a persistent SMB mapping. S: attaches the configured VHDX read/write for this boot.
+Only open it on one machine at a time. Close games and eject the virtual disk in Disk Management
+before disconnecting H: or moving to a different VM. The script never formats the disk.

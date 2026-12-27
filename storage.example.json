@@ -1,0 +1,6 @@
+{
+  "Share": "\\\\server.example.com\\backup",
+  "Username": "YOUR_USER",
+  "Password": "YOUR_PASSWORD",
+  "Vhdx": "H:\\NTFS.vhdx"
+}
