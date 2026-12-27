@@ -24,6 +24,7 @@ async function init(){
     $(id).value=data[id];
   }
   keyPreview = data.key_preview || "";
+  $("europeOnly").checked = !!data.europe_only;
   $("key").placeholder = data.key ? `Configured · ${keyPreview} · leave blank or enter a replacement` : "Required for search and rental";
   $("key").required = !data.key;
   for(const [id,title] of Object.entries(titles)){
@@ -119,7 +120,7 @@ const usd = value => Number.isFinite(Number(value)) ? "$" + Number(value).toFixe
 $("filters").onsubmit = async e => {
   e.preventDefault();
   $("results").hidden = true;
-  const data = {key:$("key").value};
+  const data = {key:$("key").value,europe_only:$("europeOnly").checked};
   for(const id in titles) data[id] = +$(id).value;
   const button = e.target.querySelector("button");
   button.disabled = true;
@@ -218,7 +219,30 @@ function render(){
     const note=document.createElement("div"); note.className="comment";
     const noteLabel=document.createElement("b"); noteLabel.textContent="Previous comments:";
     const noteText=document.createElement("span"); noteText.textContent=comments || "No comments for this machine or host.";
-    note.append(noteLabel,noteText); card.append(note); container.append(card);
+    note.append(noteLabel,noteText); card.append(note);
+    const savedOfferNote=(o.private_comments||[]).find(h=>String(h.offer_id)===String(o.id)&&h.source!=="linux-preflight");
+    const editor=document.createElement("details");
+    const editorSummary=document.createElement("summary");
+    editorSummary.textContent=savedOfferNote ? "Edit private offer comment" : "Add private offer comment";
+    const editorLabel=document.createElement("label");
+    editorLabel.textContent="Private note for this offer (saved on this computer)";
+    const editorInput=document.createElement("textarea");
+    editorInput.maxLength=2000; editorInput.value=savedOfferNote?.comment||"";
+    editorInput.placeholder="For example: rental failed, unusual network behavior, or host notes";
+    const saveButton=document.createElement("button");
+    saveButton.type="button"; saveButton.textContent="Save offer comment";
+    saveButton.onclick=async()=>{
+      saveButton.disabled=true;
+      try{
+        const result=await api("offer-comment",{id:o.id,revision,comment:editorInput.value});
+        o.private_comments=result.private_comments||[];
+        render();
+      }catch(error){
+        $("error").textContent=error?.message||String(error);
+      }finally{saveButton.disabled=false;}
+    };
+    editor.append(editorSummary,editorLabel,editorInput,saveButton); card.append(editor);
+    container.append(card);
   }
 }
 $("previous").onclick = () => { currentPage=Math.max(0,currentPage-1); render(); };

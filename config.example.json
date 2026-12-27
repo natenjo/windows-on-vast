@@ -13,6 +13,7 @@
   "cores": 8,
   "download": 500,
   "upload": 80,
+  "europe_only": false,
   "timezone": "Berlin",
   "keyboard": "German (Germany)"
 }

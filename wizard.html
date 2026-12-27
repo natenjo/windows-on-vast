@@ -15,6 +15,7 @@ h2{font-size:19px;margin:0 0 10px}
 section{border-top:1px solid var(--line);padding:12px 0}
 label,small,p{color:var(--muted)}
 label{display:block;font-size:13px}
+label.inline{display:inline-block;margin:6px 12px 6px 0}
 input,button,select,textarea{font:inherit;border:1px solid #425361;border-radius:7px;padding:8px 10px;color:inherit;background:var(--panel)}
 input:not([type=checkbox]),select,textarea{width:100%;margin:4px 0 8px}
 input[type=checkbox]{accent-color:var(--mint);width:16px;height:16px;vertical-align:middle}
@@ -57,6 +58,7 @@ fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
 <form id="filters">
 <label id="keyLabel">Vast.ai API key<input id="key" type="password" autocomplete="off" placeholder="Required for search and rental"></label>
 <div class="grid criteria-grid" id="numbers"></div>
+<label class="inline"><input type="checkbox" id="europeOnly"> Only show hosts in Europe</label><small>Saved with the search settings.</small><br>
 <button>Search offers</button> <small>On-demand · Single GPU · No charges for search</small>
 </form>
 </details>

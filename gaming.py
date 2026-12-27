@@ -19,6 +19,13 @@ PRIVATE = ROOT / "private"
 CONFIG = PRIVATE / "config.json"
 FIELDS = dict(disk="SSD GB", ram="RAM GB", vram="VRAM GB", cores="vCPU",
               download="Download Mbit/s", upload="Upload Mbit/s")
+EUROPE_COUNTRY_CODES = (
+    "AD", "AL", "AM", "AT", "AX", "AZ", "BA", "BE", "BG", "BY", "CH", "CY", "CZ",
+    "DE", "DK", "EE", "ES", "FI", "FO", "FR", "GB", "GE", "GG", "GI", "GR", "HR",
+    "HU", "IE", "IM", "IS", "IT", "JE", "LI", "LT", "LU", "LV", "MC", "MD", "ME",
+    "MK", "MT", "NL", "NO", "PL", "PT", "RO", "RS", "RU", "SE", "SI", "SK", "SM",
+    "TR", "UA", "VA", "XK",
+)
 
 
 def ssh_tool(name):
@@ -68,6 +75,8 @@ def offers(cfg):
              "cpu_cores_effective": {"gte": cfg["cores"]},
              "gpu_ram": {"gte": cfg["vram"] * 1000}, "cpu_ram": {"gte": cfg["ram"] * 1000},
              "inet_down": {"gte": cfg["download"]}, "inet_up": {"gte": cfg["upload"]}}
+    if cfg.get("europe_only", False):
+        query["geolocation"] = {"in": list(EUROPE_COUNTRY_CODES)}
     res = requests.post("https://console.vast.ai/api/v0/bundles/", json=query,
                         headers={"Authorization": "Bearer " + cfg["vast_api_key"]},
                         timeout=25, allow_redirects=False)

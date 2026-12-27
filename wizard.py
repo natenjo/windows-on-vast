@@ -264,6 +264,29 @@ def offer_comments_for(row):
             same(comment, "machine_id") or same(comment, "host_id")]
 
 
+def save_offer_comment(row, text):
+    data = read(offer_comments_path)
+    comments = data.setdefault("comments", [])
+    offer_id = str(row["id"])
+    matching = [comment for comment in comments
+                if str(comment.get("offer_id")) == offer_id and
+                comment.get("source") != "linux-preflight"]
+    if not text:
+        data["comments"] = [comment for comment in comments if comment not in matching]
+        write(offer_comments_path, data)
+        return None
+    entry = matching[0] if matching else {}
+    now = pref.now()
+    entry.update(offer_id=row["id"], machine_id=row.get("machine_id"),
+                 host_id=row.get("host_id"), source="user-offer", comment=text,
+                 updated_at=now)
+    if not matching:
+        entry["created_at"] = now
+        comments.append(entry)
+    write(offer_comments_path, data)
+    return entry
+
+
 def record_host_preflight(host_id, instance_id, run, topology, network=None):
     """Keep one evolving Linux preflight note per host, instance and deployment run."""
     if host_id is None:
@@ -815,9 +838,23 @@ def api(action):
                 st = read(storage_path)
                 return dict(stage=state.get("stage"), history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
                             timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
+                            europe_only=bool(g.cfg.get("europe_only", False)),
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
                             vhdx=st.get("MountVhdx", True))
+            if action == "offer-comment":
+                if data.get("revision") != revision:
+                    raise ValueError("Search again before saving this offer comment.")
+                offer_id = int(data["id"])
+                row = catalog.get(offer_id)
+                if not row:
+                    raise ValueError("This offer is no longer in the current search.")
+                comment = data.get("comment", "")
+                if not isinstance(comment, str) or len(comment) > 2000:
+                    raise ValueError("Offer comments must be text with at most 2,000 characters.")
+                save_offer_comment(row, comment.strip())
+                row["private_comments"] = offer_comments_for(row)
+                return {"ok": True, "private_comments": row["private_comments"]}
             if state["stage"] in ("verify", "working"):
                 return state
             if action == "comment":
@@ -838,6 +875,10 @@ def api(action):
                     if not (100 if key == "disk" else 0) <= value <= 1000000:
                         raise ValueError("Invalid filter.")
                     g.cfg[key] = value
+                europe_only = data.get("europe_only", g.cfg.get("europe_only", False))
+                if not isinstance(europe_only, bool):
+                    raise ValueError("Europe-only must be a true/false setting.")
+                g.cfg["europe_only"] = europe_only
                 rows = g.offers(g.cfg)
                 g.save()
                 eligible = [r for r in rows if check_offer(r)]
