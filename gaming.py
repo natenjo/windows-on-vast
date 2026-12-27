@@ -21,6 +21,20 @@ FIELDS = dict(disk="SSD GB", ram="RAM GB", vram="VRAM GB", cores="vCPU",
               download="Download Mbit/s", upload="Upload Mbit/s")
 
 
+def ssh_tool(name):
+    """Resolve a matching OpenSSH executable, skipping SSH.cmd and stale Windows copies."""
+    if os.name == "nt":
+        windows = os.environ.get("WINDIR")
+        if windows:
+            candidate = Path(windows) / "System32" / "OpenSSH" / (name + ".exe")
+            if candidate.is_file():
+                return str(candidate)
+    for candidate in (shutil.which(name + ".exe"), shutil.which(name)):
+        if candidate and (os.name != "nt" or Path(candidate).suffix.lower() == ".exe"):
+            return candidate
+    return None
+
+
 def save():
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2), encoding="utf8")
@@ -82,7 +96,7 @@ def ssh():
     known = (ROOT / cfg["known_hosts"]).resolve()
     if not known.is_file():
         raise ValueError("Save the verified Windows host key first.")
-    return ["ssh", "-o", f'UserKnownHostsFile="{known.as_posix()}"',
+    return [ssh_tool("ssh"), "-o", f'UserKnownHostsFile="{known.as_posix()}"',
             "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
             "-p", str(int(cfg["port"])), "vast@" + host]
 
@@ -98,7 +112,7 @@ def guest(script, timeout=60):
 def display(audio=False):
     """Check the monitor or playback endpoint and install only when missing."""
     command = ssh()
-    command[0] = "scp"
+    command[0] = ssh_tool("scp")
     command[command.index("-p")] = "-P"
     target = command.pop()
     path = "C:/ProgramData/VastWindows/Install-Display.ps1"
@@ -248,7 +262,7 @@ def install(prompt=input, trust=None):
     port = int(prompt("Direct SSH port: "))
     if not 1 <= port <= 65535:
         raise ValueError("Invalid port")
-    remote = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
+    remote = [ssh_tool("ssh"), "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
     if trust:
         remote[1:1] = ["-o", 'UserKnownHostsFile="' + trust.as_posix() + '"', "-o", "BatchMode=yes"]
     sp.run(remote + ["hostname; lsblk; systemd-detect-virt --vm"], check=True)

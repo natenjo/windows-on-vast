@@ -153,12 +153,8 @@ def instance_summary(item):
 
 
 def ssh_tool(name):
-    """Use the SSH companion binary next to the selected ssh.exe, avoiding stale PATH copies."""
-    ssh = shutil.which("ssh")
-    if not ssh:
-        return shutil.which(name)
-    sibling = str(Path(ssh).parent / (name + ".exe"))
-    return sibling if os.path.isfile(sibling) else shutil.which(name)
+    """Use the SSH executable family selected by the shared gaming helper."""
+    return g.ssh_tool(name)
 
 
 def quote(row):
@@ -440,7 +436,7 @@ def rent(data):
     changed = [key for key in fixed if current.get(key) != selected.get(key)]
     if changed:
         raise ValueError(f"Offer {selected['id']} changed since search ({', '.join(changed)}). Search again.")
-    if not all(ssh_tool(tool) for tool in ("ssh-keyscan", "ssh-keygen")) or not all(shutil.which(tool) for tool in ("ssh", "scp")):
+    if not all(ssh_tool(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
         raise ValueError("Install OpenSSH first.")
     if data["pair"] and not shutil.which(g.cfg["moonlight"]):
         raise ValueError("Set the Moonlight executable path in private/config.json.")
@@ -534,7 +530,7 @@ def reuse_instance(data):
     ssh_ports = ports.get("22/tcp") or []
     if not ssh_ports or not current.get("public_ipaddr"):
         raise ValueError("This KVM instance has no directly mapped SSH port. Add a TCP 22 mapping in Vast first.")
-    if not all(ssh_tool(tool) for tool in ("ssh-keyscan", "ssh-keygen")) or not all(shutil.which(tool) for tool in ("ssh", "scp")):
+    if not all(ssh_tool(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
         raise ValueError("Install OpenSSH first.")
     if data.get("pair") and not shutil.which(g.cfg["moonlight"]):
         raise ValueError("Set the Moonlight executable path in private/config.json.")
