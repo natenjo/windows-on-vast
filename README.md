@@ -22,7 +22,8 @@ Use python3 if required. The wizard loads [config.example.json](config.example.j
 |---|---|
 | 1 Search KVM | Set SSD capacity and minimum RAM, VRAM, effective vCPU, download and upload speeds. Enter accepts each displayed default. |
 | 6 Install Windows | Stage the installer on a fresh Linux KVM guest, pin its future Windows SSH key and offer to reboot. |
-| 2 Configure Windows | Connect over SSH, sign in to Tailscale, optionally install the storage shortcut and pair Moonlight. |
+| 2 Configure Windows | Connect over SSH, sign in to Tailscale, check for a monitor, optionally install the storage shortcut and pair Moonlight. |
+| 7 Check display | Check an existing Windows guest and add a virtual display only if no working monitor is present. |
 | 3 Pair | Check the Moonlight app list or pair an additional client. |
 | 4 SSH | Open a Windows shell as vast. Also available via python gaming.py ssh or SSH.cmd on Windows. |
 | 5 Desktop | Launch the Desktop stream over Tailscale. |
@@ -55,7 +56,7 @@ For an existing guest supply its public IP, mapped SSH port and verified Windows
 
 Approve the Tailscale login link in your browser when requested. Select the local Moonlight executable if it is outside PATH. The wizard submits the PIN for a fresh request from your Tailscale IP. If already paired, it skips registration. If app listing fails, check connectivity and existing clients before pairing again.
 
-A successful app list verifies pairing only. A headless VM may need a virtual monitor and an interactive Windows session before Sunshine can capture a desktop. Stop the VM in Vast after gaming to avoid continued compute charges. Disk charges can continue.
+A successful app list verifies pairing only. If Moonlight reports **503** during capture initialization, run option 7. Option 2 offers the same check by default. The helper uses administrator SSH to install [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) on headless x64 guests. It verifies the archive SHA-256 and signed catalog, temporarily adds the pinned SignPath leaf certificate to Trusted Publishers during driver staging if needed, removes that temporary entry in a finally block, preserves existing display settings and restarts Sunshine after the new monitor appears. This can interrupt a stream. If a monitor is present already, it skips installation. Check the Sunshine log and NVIDIA driver if capture still fails. Stop the VM in Vast after gaming to avoid continued compute charges. Disk charges can continue.
 
 ## Optional SMB storage
 

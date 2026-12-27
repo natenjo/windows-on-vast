@@ -86,6 +86,18 @@ def guest(script):
                            text=True, timeout=60).strip()
 
 
+def display():
+    """Install a verified virtual monitor only if the Windows VM is headless."""
+    command = ssh()
+    command[0] = "scp"
+    command[command.index("-p")] = "-P"
+    target = command.pop()
+    path = "C:/ProgramData/VastWindows/Install-Display.ps1"
+    sp.run(command + [str(ROOT / "Install-Display.ps1"), target + ":" + path], check=True)
+    sp.run(ssh() + ["powershell -NoProfile -ExecutionPolicy Bypass -File " + path],
+           check=True, timeout=240)
+
+
 def setup():
     ask("server", "Public IP")
     ask("port", "SSH port")
@@ -99,6 +111,8 @@ def setup():
         input("Sign in in your browser, then press Enter.")
     cfg["tail_ip"] = str(ipaddress.IPv4Address(guest(ts + "ip -4")))
     save()
+    if input("Check display and install a virtual monitor if missing? [Y/n] ").lower() != "n":
+        display()
     if input("Install the SMB shortcut from private/storage.json? [y/N] ").lower() == "y":
         shell = shutil.which("pwsh") or shutil.which("powershell")
         if not shell:
@@ -245,11 +259,11 @@ if __name__ == "__main__":
     cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
-    actions = {"6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
+    actions = {"7": display, "6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
                "5": lambda: sp.run(moon("stream", "Desktop"))}
     while True:
         choice = "4" if sys.argv[1:] == ["ssh"] else input(
-            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  0 Exit > ")
+            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  7 Check display  0 Exit > ")
         if choice == "0":
             break
         try:
