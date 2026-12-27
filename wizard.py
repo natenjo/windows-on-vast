@@ -61,12 +61,16 @@ def init():
         elif record and record.get("status") == "booked" and job.get("existing"):
             events = record.get("events", [])
             last = events[-1] if events else {}
-            if last.get("stage") == "working" and str(last.get("message", "")).startswith("Waiting for instance "):
-                # Safe resume point: no host-key approval has happened and no disk operation started.
+            waiting_for_ssh = (last.get("stage") == "working" and
+                               str(last.get("message", "")).startswith("Waiting for instance "))
+            waiting_for_approval = last.get("stage") == "verify"
+            if waiting_for_ssh or waiting_for_approval:
+                # Both resume points are safe: no host-key approval or disk operation has happened.
+                # Re-run the SSH probe after a restart so the key is captured and shown again.
                 active_instance = int(instance)
                 active_started = record.get("run_started") or record.get("started")
                 active_run = int(record.get("run_number", 1))
-                state = {"stage": "working", "message": last["message"], "since": last.get("time"),
+                state = {"stage": "working", "message": "Resuming the safe SSH verification step.", "since": pref.now(),
                          "events": events, "instance": int(instance)}
                 threading.Thread(target=deploy, args=(job,), daemon=True).start()
 
@@ -602,6 +606,13 @@ def api(action):
                 return reuse_instance(data)
             if action in ("delete-instance", "destroy-instance"):
                 return destroy_instance(action, data)
+            if action == "init":
+                st = read(storage_path)
+                return dict(stage=state.get("stage"), history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
+                            timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
+                            share=st.get("Share", ""), user=st.get("Username", ""),
+                            path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
+                            vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
             if state["stage"] in ("verify", "working"):
                 return state
             if action == "comment":
@@ -613,13 +624,6 @@ def api(action):
                 g.cfg.update(timezone=data["timezone"], keyboard=data["keyboard"])
                 g.save()
                 return {"ok":True}
-            if action == "init":
-                st = read(storage_path)
-                return dict(stage=state.get("stage"), history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
-                            timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
-                            share=st.get("Share", ""), user=st.get("Username", ""),
-                            path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
-                            vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
             if action == "search":
                 catalog.clear()
                 if data.get("key"):
