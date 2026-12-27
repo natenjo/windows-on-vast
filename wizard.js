@@ -166,7 +166,12 @@ function render(){
       const hardware=h.hardware||{};
       return `Machine ${hardware.machine_id ?? "?"} / Host ${hardware.host_id ?? "?"}: ${h.comment}`;
     });
-    const offerComments = (o.private_comments||[]).map(h=>`Offer ${h.offer_id}: ${h.comment}`);
+    const offerComments = (o.private_comments||[]).map(h=>{
+      const when=h.observed_at ? ` · ${new Date(h.observed_at).toLocaleString()}` : "";
+      const scope=h.source==="linux-preflight" ? `Host ${h.host_id} · Linux preflight${when}` :
+        h.offer_id!=null ? `Offer ${h.offer_id}` : h.machine_id!=null ? `Machine ${h.machine_id}` : `Host ${h.host_id??"?"}`;
+      return `${scope}: ${h.comment}`;
+    });
     const comments = [...historyComments,...offerComments].join("\n");
     const card = document.createElement("article");
     card.className = "offer";
@@ -206,6 +211,11 @@ function render(){
       item.append(key,val); specs.append(item);
     }
     card.append(specs);
+    const ownRentals=o.host_account_rental_count==null ? "your rental count unavailable" :
+      `your rentals: ${o.host_account_rental_count}`;
+    const hostStats=document.createElement("p"); hostStats.className="host-stats";
+    hostStats.textContent=`Host activity: ${o.host_offer_count??0} matching offer${o.host_offer_count===1?"":"s"} in this API search · ${ownRentals} · total rentals across all Vast customers are not exposed by the API.`;
+    card.append(hostStats);
     const note=document.createElement("div"); note.className="comment";
     const noteLabel=document.createElement("b"); noteLabel.textContent="Previous comments:";
     const noteText=document.createElement("span"); noteText.textContent=comments || "No comments for this machine or host.";

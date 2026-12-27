@@ -53,6 +53,8 @@ def init():
     instance = job.get("id")
     if instance:
         record = next((entry for entry in pref.records() if entry.get("instance") == instance), None)
+        if record and job.get("host_id") is None:
+            job["host_id"] = (record.get("hardware") or {}).get("host_id")
         if record and record.get("status") == "error":
             events = record.get("events", [])
             last = events[-1] if events else {}
@@ -260,6 +262,100 @@ def offer_comments_for(row):
     return [comment for comment in comments if
             str(comment.get("offer_id")) == str(row.get("id")) or
             same(comment, "machine_id") or same(comment, "host_id")]
+
+
+def record_host_preflight(host_id, instance_id, run, topology, network=None):
+    """Keep one evolving Linux preflight note per host, instance and deployment run."""
+    if host_id is None:
+        return
+    cpu_count = topology.get("cpu_count", "unknown")
+    layout = (f"{topology.get('sockets', '?')} sockets × "
+              f"{topology.get('cores_per_socket', '?')} cores × "
+              f"{topology.get('threads_per_core', '?')} threads")
+    advertised = topology.get("vast_advertised_vcpus")
+    text = f"Linux preflight: {cpu_count} logical CPUs ({layout}); Vast advertised {advertised if advertised is not None else 'unknown'} vCPUs."
+    if network is None:
+        text += " Tailscale UDP preflight was not reached."
+    else:
+        mapped = (f"mapped to external UDP {network['vast_udp_host_port']}"
+                  if network.get("vast_udp_host_port") else "not mapped by Vast")
+        text += (f" Tailscale netcheck UDP outbound={network.get('udp_outbound')}; "
+                 f"Vast UDP 41641 {mapped}; {network.get('assessment', 'assessment unavailable')}.")
+
+    data = read(offer_comments_path)
+    comments = data.setdefault("comments", [])
+    entry = next((comment for comment in comments
+                  if comment.get("source") == "linux-preflight" and
+                  str(comment.get("instance_id")) == str(instance_id) and
+                  int(comment.get("run", 1)) == int(run)), None)
+    now = pref.now()
+    if entry is None:
+        entry = {"host_id": host_id, "instance_id": int(instance_id), "run": int(run),
+                 "source": "linux-preflight", "observed_at": now}
+        comments.append(entry)
+    entry.update(host_id=host_id, preflight_comment=text, updated_at=now)
+    route = entry.get("tailscale_route_result")
+    entry["comment"] = text + (f" Final Windows Tailscale path: {route}." if route else "")
+    write(offer_comments_path, data)
+
+
+def record_host_route(host_id, instance_id, run, route_output):
+    """Append the observed Windows peer route to the matching host preflight note."""
+    if host_id is None:
+        return
+    output = str(route_output or "")
+    lowered = output.lower()
+    if "derp" in lowered:
+        summary = "relayed via DERP"
+    elif " via " in lowered:
+        summary = "direct path observed"
+    elif output:
+        summary = "route output inconclusive"
+    else:
+        summary = "not checked"
+    data = read(offer_comments_path)
+    comments = data.setdefault("comments", [])
+    entry = next((comment for comment in comments
+                  if comment.get("source") == "linux-preflight" and
+                  str(comment.get("instance_id")) == str(instance_id) and
+                  int(comment.get("run", 1)) == int(run)), None)
+    now = pref.now()
+    if entry is None:
+        entry = {"host_id": host_id, "instance_id": int(instance_id), "run": int(run),
+                 "source": "linux-preflight", "observed_at": now, "preflight_comment": ""}
+        comments.append(entry)
+    entry.update(host_id=host_id, tailscale_route_result=summary, updated_at=now)
+    entry["comment"] = (entry.get("preflight_comment", "") +
+                        f" Final Windows Tailscale path: {summary}.").strip()
+    write(offer_comments_path, data)
+
+
+def save_host_observation(recorder, *args):
+    try:
+        recorder(*args)
+    except Exception as exc:
+        progress(f"Warning: host-level observation could not be saved ({type(exc).__name__}).")
+
+
+def host_search_counts(rows):
+    """Count matching offers and the user's own current rentals per host."""
+    offer_counts = {}
+    for row in rows:
+        host_id = row.get("host_id")
+        if host_id is not None:
+            key = str(host_id)
+            offer_counts[key] = offer_counts.get(key, 0) + 1
+    rental_counts = {}
+    rentals_available = True
+    try:
+        for item in list_instances():
+            host_id = item.get("host_id")
+            if host_id is not None:
+                key = str(host_id)
+                rental_counts[key] = rental_counts.get(key, 0) + 1
+    except (requests.RequestException, ValueError):
+        rentals_available = False
+    return offer_counts, rental_counts, rentals_available
 
 
 def wait_for(probe, minutes):
@@ -471,16 +567,21 @@ def configure(job):
     ip = wait_for(lambda: g.guest(ts + "ip -4"), 15)
     g.cfg["tail_ip"] = str(ipaddress.IPv4Address(ip))
     g.save()
-    if job["pair"]:
-        progress("Pairing the local Moonlight client with Sunshine.")
-        g.pair(auto=True)
     tail_route = None
     tail_cli = shutil.which("tailscale")
     if tail_cli:
-        result = sp.run([tail_cli, "ping", "--c", "3", "--until-direct=false", ip],
-                        capture_output=True, text=True, timeout=30)
-        tail_route = result.stdout.strip()[-1000:] or result.stderr.strip()[-1000:]
-    pref.update(job["id"], status="ready", finished=pref.now(), tailscale_route=tail_route)
+        try:
+            result = sp.run([tail_cli, "ping", "--c", "3", "--until-direct=false", ip],
+                            capture_output=True, text=True, timeout=30)
+            tail_route = result.stdout.strip()[-1000:] or result.stderr.strip()[-1000:]
+        except sp.TimeoutExpired:
+            tail_route = "route probe timed out"
+    pref.update(job["id"], tailscale_route=tail_route)
+    save_host_observation(record_host_route, job.get("host_id"), job["id"], active_run, tail_route)
+    if job["pair"]:
+        progress("Pairing the local Moonlight client with Sunshine.")
+        g.pair(auto=True)
+    pref.update(job["id"], status="ready", finished=pref.now())
     progress(f"Ready at {ip}. Tailscale route: {tail_route or 'not checked'}. Windows login: private/login-{job['id']}.json. "
              "Use option 5 in gaming.py to stream.", "done")
 
@@ -494,6 +595,7 @@ def deploy(job):
         topology = linux_cpu_topology(host, port, path)
         topology["vast_advertised_vcpus"] = job.get("vcpus")
         pref.update(job["id"], linux_preflight=topology)
+        save_host_observation(record_host_preflight, job.get("host_id"), job["id"], active_run, topology)
         count = topology["cpu_count"]
         sockets = topology["sockets"]
         cores = topology["cores_per_socket"]
@@ -506,6 +608,7 @@ def deploy(job):
         progress("Checking outbound UDP and Vast's UDP 41641 mapping from Linux.")
         network = tailscale_linux_preflight(host, port, path, udp_host_port)
         pref.update(job["id"], tailscale_preflight=network)
+        save_host_observation(record_host_preflight, job.get("host_id"), job["id"], active_run, topology, network)
         progress(f"Tailscale preflight: {network['assessment']}. UDP outbound: {network['udp_outbound']}; "
                  f"Vast UDP mapping: {udp_host_port or 'none'}.")
         progress(f"Linux SSH key was captured and pinned automatically ({fingerprint}). Preparing Windows.")
@@ -579,6 +682,7 @@ def rent(data):
         detail = str(detail).replace(g.cfg["vast_api_key"], "[redacted]")[:300]
         raise ValueError(f"Vast declined offer {selected['id']}: {detail}")
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
+               host_id=selected.get("host_id"),
                vcpus=selected.get("cpu_cores_effective"),
                smb=data["smb"], pair=data["pair"])
     if g.CONFIG.exists():
@@ -646,7 +750,7 @@ def reuse_instance(data):
     if not any(record.get("instance") == instance for record in pref.records()):
         pref.update(instance, started=pref.now(), hardware=hardware, disk=current.get("disk_space"),
                     status="rented", comment="", timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
-    job = {"id": instance, "machine": int(current["machine_id"]),
+    job = {"id": instance, "machine": int(current["machine_id"]), "host_id": current.get("host_id"),
            "vcpus": current.get("cpu_cores_effective"), "smb": bool(data.get("smb")),
            "pair": bool(data.get("pair")), "existing": True}
     write(job_path, job)
@@ -736,8 +840,14 @@ def api(action):
                     g.cfg[key] = value
                 rows = g.offers(g.cfg)
                 g.save()
-                catalog.update({r["id"]:quote(r) | {"private_comments":offer_comments_for(r)}
-                                for r in rows if check_offer(r)})
+                eligible = [r for r in rows if check_offer(r)]
+                offer_counts, rental_counts, rentals_available = host_search_counts(eligible)
+                catalog.update({r["id"]:quote(r) | {
+                                    "private_comments": offer_comments_for(r),
+                                    "host_offer_count": offer_counts.get(str(r.get("host_id")), 0),
+                                    "host_account_rental_count": (rental_counts.get(str(r.get("host_id")), 0)
+                                                                   if rentals_available else None)}
+                                for r in eligible})
                 revision = secrets.token_hex(12)
                 history = pref.records()
                 return {"key_preview":(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"),
