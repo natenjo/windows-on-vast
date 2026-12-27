@@ -456,6 +456,47 @@ def save_host_observation(recorder, *args):
         progress(f"Warning: host-level observation could not be saved ({type(exc).__name__}).")
 
 
+def record_cpu_topology_unsuitable(job, topology):
+    """Record an unsuitable one-core-per-socket layout against its offer, machine and host."""
+    data = read(offer_comments_path)
+    comments = data.setdefault("comments", [])
+    machine_id = job.get("machine")
+    host_id = job.get("host_id")
+    instance_id = int(job["id"])
+    entry = next((comment for comment in comments
+                  if comment.get("source") == "cpu-topology-unsuitable" and
+                  str(comment.get("machine_id")) == str(machine_id) and
+                  str(comment.get("host_id")) == str(host_id)), None)
+    now = pref.now()
+    count = topology.get("cpu_count", "unknown")
+    sockets = topology.get("sockets", "unknown")
+    cores = topology.get("cores_per_socket", "unknown")
+    threads = topology.get("threads_per_core", "unknown")
+    advertised = topology.get("vast_advertised_vcpus", "unknown")
+    text = (
+        f"UNSUITABLE for Windows gaming: Linux exposed {count} logical CPUs as "
+        f"{sockets} sockets × {cores} cores/socket × {threads} threads/core; "
+        f"Vast advertised {advertised} vCPUs. Machine {machine_id}, Host {host_id}, "
+        f"instance {instance_id}. The Wizard automatically destroys guests with "
+        "4 or more sockets and 1 core per socket before changing the disk."
+    )
+    if entry is None:
+        entry = {"machine_id": machine_id, "host_id": host_id,
+                 "source": "cpu-topology-unsuitable", "created_at": now,
+                 "instance_ids": []}
+        comments.append(entry)
+    instances = list(entry.get("instance_ids") or [])
+    if instance_id not in instances:
+        instances.append(instance_id)
+    entry.update(offer_id=job.get("offer_id") or entry.get("offer_id"),
+                 machine_id=machine_id, host_id=host_id,
+                 instance_id=instance_id, instance_ids=instances,
+                 sockets=sockets, cores_per_socket=cores, threads_per_core=threads,
+                 logical_cpus=count, advertised_vcpus=advertised,
+                 unsuitable=True, observed_at=now, updated_at=now, comment=text)
+    write(offer_comments_path, data)
+
+
 def host_search_counts(rows):
     """Count matching offers and the user's own current rentals per host."""
     offer_counts = {}
@@ -507,6 +548,53 @@ def find_guest(job):
     if not fingerprint:
         return
     return host, port, path, fingerprint, udp_host_port
+
+
+def auto_destroy_unsuitable_cpu_instance(job, topology):
+    """Permanently remove a guest with an unusable many-socket CPU presentation."""
+    global active_instance, state
+    instance = int(job["id"])
+    current = next((item for item in list_instances()
+                    if int(item.get("id", -1)) == instance), None)
+    if not current:
+        raise RuntimeError(
+            f"Unsafe CPU topology was recorded, but Vast no longer lists instance {instance}; "
+            "check its status and billing."
+        )
+    if int(current.get("machine_id") or -1) != int(job["machine"]):
+        raise RuntimeError("The instance machine ID changed; no automatic deletion was sent.")
+    if (job.get("host_id") is not None and current.get("host_id") is not None and
+            int(current["host_id"]) != int(job["host_id"])):
+        raise RuntimeError("The instance host ID changed; no automatic deletion was sent.")
+
+    sockets = int(topology["sockets"])
+    cores = int(topology["cores_per_socket"])
+    message = (
+        f"Unsafe CPU layout ({sockets} sockets × {cores} core per socket); "
+        f"automatically deleting instance {instance} as configured."
+    )
+    progress(message)
+    result = vast("DELETE", f"instances/{instance}/")
+    if not result.get("success"):
+        raise RuntimeError(
+            f"Vast did not confirm automatic deletion of instance {instance}; "
+            "check the instance immediately because charges may continue."
+        )
+
+    finished = pref.now()
+    event = {"time": finished, "stage": "destroyed",
+             "message": f"Instance {instance} was automatically deleted because its CPU layout was unsuitable."}
+    record = next((entry for entry in pref.records()
+                   if int(entry.get("instance", -1)) == instance), None)
+    events = [*((record or {}).get("events", [])), event]
+    if record:
+        pref.update(instance, status="destroyed", finished=finished, events=events,
+                    cpu_topology_unsuitable=True)
+        append_deployment_log(instance, record.get("run_started") or record.get("started") or finished,
+                              event, record.get("run_number", 1))
+    state = {"stage": "destroyed", "message": event["message"], "since": finished,
+             "events": events, "instance": instance}
+    active_instance = None
 
 
 def capture_host_key(host, port, path):
@@ -802,6 +890,11 @@ def deploy(job):
         cores = topology["cores_per_socket"]
         threads = topology["threads_per_core"]
         progress(f"Linux CPU preflight: {count} logical CPUs; {sockets} sockets × {cores} cores × {threads} threads.")
+        if sockets >= 4 and cores == 1:
+            record_cpu_topology_unsuitable(job, topology)
+            pref.update(job["id"], cpu_topology_unsuitable=True)
+            auto_destroy_unsuitable_cpu_instance(job, topology)
+            return
         advertised = job.get("vcpus")
         if advertised is not None and count < int(round(float(advertised))):
             raise ValueError(f"Linux exposes {count} vCPUs, but Vast advertises {advertised:g}; Windows installation stopped before disk changes.")
@@ -893,7 +986,7 @@ def rent(data):
         detail = str(detail).replace(g.cfg["vast_api_key"], "[redacted]")[:300]
         raise ValueError(f"Vast declined offer {selected['id']}: {detail}")
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
-               host_id=selected.get("host_id"),
+               host_id=selected.get("host_id"), offer_id=int(selected["id"]),
                vcpus=selected.get("cpu_cores_effective"),
                smb=data["smb"], pair=data["pair"], kvm_guest_required=True)
     if g.CONFIG.exists():
