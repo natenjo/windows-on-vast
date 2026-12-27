@@ -3,18 +3,25 @@
 <title>Windows on Vast · Setup</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10171e;color:#eef6fa;font:16px/1.5 system-ui}main{max-width:1220px;margin:auto;padding:5vh 4vw}header{color:#77e4c4;letter-spacing:.13em;font-weight:650;font-size:13px}h1{font-size:clamp(28px,4vw,48px);letter-spacing:-.04em;margin:16px 0}section{border-top:1px solid #354450;padding:20px 0}h2{font-size:22px;margin:0 0 16px}label,small,p{color:#bbcad5}label{display:block;font-size:14px}input,button{font:inherit;border:1px solid #425361;border-radius:7px;padding:11px;color:inherit;background:#182531}input:not([type=checkbox]){width:100%;margin:5px 0 12px}input[type=checkbox]{accent-color:#77e4c4;width:17px;height:17px;vertical-align:middle}button{cursor:pointer;background:#79ebca;color:#102220;font-weight:650;border:0;margin:6px 6px 6px 0}button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#263947;color:white}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px}.scroll{overflow:auto;max-height:54vh}table{width:100%;font-size:13px;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:9px;border-bottom:1px solid #31404b;white-space:nowrap}th{position:sticky;top:0;background:#223340}tr:hover{background:#1b2b35}#error{color:#ffb5a6;position:sticky;top:0;background:#10171e;z-index:2}a,strong{color:#79ebca}#summary,#message{padding:18px;background:#1a2934;border-radius:8px;overflow-wrap:anywhere}#notice{color:#ffc585}fieldset{border:0;padding:10px 0;margin:0}fieldset:disabled{opacity:.5}
+select,textarea{width:100%;font:inherit;color:inherit;background:#182531;padding:10px;border:1px solid #425361;border-radius:7px;margin:6px 0}
+details{margin:14px 0;padding:12px;background:#182531;border-radius:8px}summary{cursor:pointer}td.note{white-space:pre-wrap;min-width:170px;max-width:320px;overflow-wrap:anywhere}#rows tr td:nth-child(2){color:#79ebca}
 </style>
 <main><header>WINDOWS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
 <h1>Set up a gaming PC</h1>
 <p id="error" role="alert"></p><p id="notice"></p>
+<details id="history"><summary>Deployment history � <span id="total"></span></summary><div id="entries"></div></details>
 <section id="search"><h2>01 &nbsp; Find a KVM machine</h2>
 <form id="filters"><label id="keyLabel">Vast.ai API key<input id="key" type="password" autocomplete="off"></label>
 <div class="grid" id="numbers"></div>
 <button>Search offers</button> <small>On-demand · Single GPU · No charges for search</small></form>
 <div id="results" hidden><label>Filter by country, CPU, GPU or offer ID<input id="filter" placeholder="e.g. Sweden or RTX 5080"></label>
 <p id="count"></p>
-<div class="scroll"><table><thead><tr><th>Offer</th><th>Location</th><th>GPU / GB</th><th>CPU / vCPU</th><th>RAM GB</th><th>Disk max GB</th><th>↓ / ↑ Mbps</th><th>Reliability</th><th>VM/h</th><th>SSD/h</th><th>Total/h</th><th>In / Out per GB</th></tr></thead><tbody id="rows"></tbody></table></div></div></section>
+<label><input id="showComments" type="checkbox"> Show private comments in offers</label>
+<div class="scroll"><table><thead><tr><th>Offer</th><th>Rental history</th><th>Machine / Host</th><th id="notesHead" hidden>Comments</th><th>Location</th><th>GPU / GB</th><th>CPU / vCPU</th><th>RAM GB</th><th>Disk max GB</th><th>↓ / ↑ Mbps</th><th>Reliability</th><th>VM/h</th><th>SSD/h</th><th>Total/h</th><th>In / Out per GB</th></tr></thead><tbody id="rows"></tbody></table></div></div></section>
 <section id="options" hidden><h2>02 &nbsp; Personalize your PC</h2><button class="alt" id="back">Change machine</button><p id="summary"></p>
+<div class="grid"><label>Time zone<select id="timezone"></select></label><label>Keyboard layout<select id="keyboard"></select></label></div>
+<button class="alt" id="defaults">Save regional defaults</button> <small id="saved"></small>
+<label>Private rental comment (optional)<textarea id="comment" maxlength="2000"></textarea></label>
 <label><input type="checkbox" id="smb"> Install an SMB desktop shortcut (H:)</label>
 <fieldset id="storage" disabled><label>Network share<input id="share" placeholder="\\server\share"></label><div class="grid"><label>Username<input id="user"></label><label>Password<input type="password" id="password" autocomplete="new-password"></label></div>
 <label><input type="checkbox" id="vhdx"> Also mount one NTFS VHDX read/write as S:</label><label>VHDX path<input id="path" placeholder="H:\Games.vhdx"></label>

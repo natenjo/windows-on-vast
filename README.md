@@ -92,3 +92,11 @@ For console setup, copy [storage.example.json](storage.example.json) to private/
 The ignored private/ directory contains plaintext credentials. Restrict its permissions to your account. The guest storage settings are readable by vast, administrators and SYSTEM. The optional standalone Configure-Gaming.ps1 -JoinTailscale workflow also supports a single-use private/tailscale.key file. The Python wizard uses interactive browser sign-in.
 
 Based on [windows-on-vast](https://github.com/reindertpelsma/windows-on-vast). See [LICENSE](LICENSE). Downloaded software retains its own licenses.
+
+## Regional settings and rental history
+
+Select a time zone and keyboard after choosing an offer. **Save regional defaults** stores both in private/config.json without renting. The wizard also saves the choices on confirmation. Option 2 can apply them to an existing VM. Windows keeps its display language. Sign out and back in if existing apps keep the old layout.
+
+Each confirmed booking creates a UTF-8 JSON file in private/history/ named after the instance ID. It records UTC timestamps, status, offer hardware, prices, disk allocation, host ID, machine ID and an optional editable comment. If Windows setup reaches the hardware check, the record also contains Windows-visible processor counts and memory. Advertised shared vCPUs can differ from guest-visible processors.
+
+Open **Deployment history** to review rentals and edit notes. Search results distinguish the same machine from a different machine on a previously used host. Enable **Show private comments in offers** to display related notes. New means no local match. The wizard does not download the full account history. Notes and history stay on this computer.

@@ -87,12 +87,12 @@ def ssh():
             "-p", str(int(cfg["port"])), "vast@" + host]
 
 
-def guest(script):
+def guest(script, timeout=60):
     import base64
     code = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';" + script
     encoded = base64.b64encode(code.encode("utf-16le")).decode()
     return sp.check_output(ssh() + ["powershell -NoProfile -OutputFormat Text -EncodedCommand " + encoded],
-                           text=True, timeout=60).strip()
+                           text=True, timeout=timeout).strip()
 
 
 def display(audio=False):
@@ -120,6 +120,9 @@ def setup():
         input("Sign in in your browser, then press Enter.")
     cfg["tail_ip"] = str(ipaddress.IPv4Address(guest(ts + "ip -4")))
     save()
+    if input("Apply saved time zone and keyboard? [Y/n] ").lower() != "n":
+        import preferences
+        preferences.apply(sys.modules[__name__])
     if input("Check display and install a virtual monitor if missing? [Y/n] ").lower() != "n":
         display()
     if input("Check audio and install VB-CABLE if missing? [Y/n] ").lower() != "n":

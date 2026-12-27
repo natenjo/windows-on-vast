@@ -12,5 +12,7 @@
   "vram": 16,
   "cores": 8,
   "download": 500,
-  "upload": 80
+  "upload": 80,
+  "timezone": "Berlin",
+  "keyboard": "German (Germany)"
 }

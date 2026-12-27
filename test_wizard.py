@@ -57,3 +57,19 @@ class BookingTests(unittest.TestCase):
         self.assertEqual(self.post("rent", data).status_code, 200)
         self.assertFalse(w.read(w.storage_path)["MountVhdx"])
         self.assertNotIn("dummy", str(self.book.call_args))
+
+    def test_history_and_matching(self):
+        import preferences as pref
+        pref.update(45, started=pref.now(), hardware={"machine_id":123,"host_id":9})
+        reply = self.post("comment", {"instance":45,"comment":"Low FPS"})
+        previous = reply.json["history"]
+        self.assertEqual(previous[0]["comment"], "Low FPS")
+        self.assertEqual(pref.matches({"machine_id":123,"host_id":17}, previous), [45])
+        self.assertEqual(pref.matches({"machine_id":456,"host_id":9}, previous), [45])
+        self.assertEqual(pref.matches({"machine_id":456,"host_id":18}, previous), [])
+        self.assertEqual(pref.matches({}, previous), [])
+
+    def test_regional_settings(self):
+        self.assertEqual(self.post("preferences", dict(timezone="Berlin", keyboard="German (Germany)")).status_code, 200)
+        self.assertEqual(w.read(w.g.CONFIG)["timezone"], "Berlin")
+        self.assertEqual(self.post("preferences", dict(timezone="unknown", keyboard="invalid")).status_code, 400)

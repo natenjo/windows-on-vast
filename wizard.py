@@ -14,6 +14,7 @@ import webbrowser
 from flask import Flask, abort, request, send_file
 import requests
 import gaming as g
+import preferences as pref
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32768
@@ -82,7 +83,7 @@ def vast(method, url, **kwargs):
 
 def quote(row):
     return {key: row.get(key) for key in (
-        "id", "machine_id", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores_effective",
+        "id", "machine_id", "host_id", "disk_name", "num_gpus", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores_effective",
         "cpu_ram", "disk_space", "geolocation", "inet_down", "inet_up", "reliability",
         "dph_base", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")}
 
@@ -155,6 +156,9 @@ def configure(job):
     progress("Waiting for Windows, NVIDIA and Sunshine. This may take 30 minutes.")
     wait_for(windows_ready, 60)
     set_login(job)
+    cpu = json.loads(g.guest("Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfProcessors,NumberOfLogicalProcessors,TotalPhysicalMemory | ConvertTo-Json -Compress"))
+    pref.update(job["id"], windows=cpu)
+    pref.apply()
     progress("Checking the virtual monitor and audio output.")
     g.display()
     g.display(True)
@@ -176,6 +180,7 @@ def configure(job):
     if job["pair"]:
         progress("Pairing the local Moonlight client with Sunshine.")
         g.pair(auto=True)
+    pref.update(job["id"], status="ready", finished=pref.now())
     progress(f"Ready at {ip}. Windows login: private/login-{job['id']}.json. "
              "Use option 5 in gaming.py to stream.", "done")
 
@@ -194,6 +199,7 @@ def deploy(job):
         g.install(lambda _: next(answers), path)
         configure(job)
     except Exception as exc:
+        pref.update(job["id"], status="error", finished=pref.now())
         # Process arguments and guest output may contain private information.
         progress(f"{state['message']} — {type(exc).__name__}. Check instance {job['id']} "
                  "in Vast. Charges continue. Do not book again.", "error")
@@ -210,9 +216,9 @@ def rent(data):
         raise ValueError("Confirm the selected rental.")
     current = next((r for r in g.offers(g.cfg) if r["id"] == selected["id"]), None)
     # Live throughput and free capacity fluctuate. Recheck minima and exact charges.
-    fixed = ("machine_id", "gpu_name", "cpu_name", "geolocation", "dph_base",
+    fixed = ("machine_id", "host_id", "gpu_name", "cpu_name", "geolocation", "dph_base",
              "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")
-    if not current or not check_offer(current) or any(current[k] != selected[k] for k in fixed):
+    if not current or not check_offer(current) or any(current.get(k) != selected[k] for k in fixed):
         raise ValueError("Offer changed or unavailable. Search again.")
     if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
         raise ValueError("Install OpenSSH first.")
@@ -247,6 +253,9 @@ def rent(data):
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
     write(job_path, job)
+    pref.update(job["id"], started=pref.now(), hardware=selected, disk=g.cfg["disk"],
+                status="booked", comment=data.get("comment", "")[:2000],
+                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     progress(f"Booked instance {job['id']}.")
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
     return state
@@ -265,9 +274,19 @@ def api(action):
                 return {"ok": True}
             if state["stage"] in ("verify", "working"):
                 return state
+            if action == "comment":
+                pref.update(int(data["instance"]), comment=data["comment"][:2000])
+                return {"history":pref.records()}
+            if action == "preferences":
+                if data["timezone"] not in pref.ZONES or data["keyboard"] not in pref.KEYS:
+                    raise ValueError("Invalid regional settings.")
+                g.cfg.update(timezone=data["timezone"], keyboard=data["keyboard"])
+                g.save()
+                return {"ok":True}
             if action == "init":
                 st = read(storage_path)
-                return dict(key=bool(g.cfg["vast_api_key"]), fields={k:g.cfg[k] for k in g.FIELDS},
+                return dict(history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
+                            timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), fields={k:g.cfg[k] for k in g.FIELDS},
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
                             vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
@@ -284,7 +303,9 @@ def api(action):
                 g.save()
                 catalog.update({r["id"]:quote(r) for r in rows if check_offer(r)})
                 revision = secrets.token_hex(12)
-                return {"rows":list(catalog.values()), "revision":revision}
+                history = pref.records()
+                return {"rows":[row | {"matches":pref.matches(row, history)} for row in catalog.values()],
+                        "history":history, "revision":revision}
             if action == "rent":
                 return rent(data)
             abort(404)
