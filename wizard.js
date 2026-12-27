@@ -23,7 +23,6 @@ async function init(){
     for(const text of items) $(id).add(new Option(text,text));
     $(id).value=data[id];
   }
-  if(data.last) $("notice").textContent = "Last instance: " + data.last + ". Check Vast before renting another.";
   keyPreview = data.key_preview || "";
   $("key").placeholder = data.key ? `Configured · ${keyPreview} · leave blank or enter a replacement` : "Required for search and rental";
   $("key").required = !data.key;

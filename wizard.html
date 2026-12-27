@@ -37,7 +37,7 @@ button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#2
 #cleanup{margin-top:12px;padding:12px;border:1px solid #8a4c42;border-radius:8px;background:#281c1d}#cleanup p{margin:4px 0 8px}
 #error{color:#ffb5a6;position:sticky;top:0;background:var(--bg);z-index:2;margin:0}
 a,strong{color:var(--mint)}#summary,#message{padding:12px;background:#1a2934;border-radius:8px;overflow-wrap:anywhere}
-#notice{color:#ffc585;margin:4px 0}fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
+fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
 .criteria-summary{color:var(--muted);font-size:13px}.criteria-grid{margin-top:8px}
 @media(max-width:1050px){main{padding:14px 18px}.grid{grid-template-columns:repeat(3,minmax(110px,1fr))}}
 @media(max-width:720px){.cards{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(110px,1fr))}.specs{font-size:13px}}
@@ -47,7 +47,7 @@ a,strong{color:var(--mint)}#summary,#message{padding:12px;background:#1a2934;bor
 <main>
 <header>WINDOWS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
 <h1>Set up a gaming PC</h1>
-<p id="error" role="alert"></p><p id="notice"></p>
+<p id="error" role="alert"></p>
 <details id="history"><summary>Deployment history · <span id="total"></span></summary><div id="entries"></div></details>
 <section id="existing"><h2>Current Vast rentals <button class="alt" id="refreshInstances">Refresh</button></h2><p id="instanceStatus" class="step-since"></p><div class="cards" id="instanceRows"></div></section>
 <section id="search">

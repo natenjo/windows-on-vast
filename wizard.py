@@ -817,7 +817,7 @@ def api(action):
                             timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
-                            vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
+                            vhdx=st.get("MountVhdx", True))
             if state["stage"] in ("verify", "working"):
                 return state
             if action == "comment":
