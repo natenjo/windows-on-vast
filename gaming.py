@@ -41,6 +41,11 @@ def search():
         if ask(key, label) < (100 if key == "disk" else 0):
             raise ValueError("Use at least 100 GB SSD and non-negative thresholds.")
     save()
+    rows = offers(cfg)
+    show(rows)
+
+
+def offers(cfg):
     # Vast returns storage_total_cost for allocated_storage, already in USD/hour.
     query = {"type": "on-demand", "limit": 500, "allocated_storage": cfg["disk"],
              "order": [["dph_total", "asc"]], "rented": {"eq": False},
@@ -55,6 +60,10 @@ def search():
     res.raise_for_status()
     rows = [r for r in res.json()["offers"] if r["vms_enabled"] and
             r["cpu_cores_effective"] >= cfg["cores"] and r["disk_space"] >= cfg["disk"]]
+    return sorted(rows, key=lambda x: x["dph_total"])
+
+
+def show(rows):
     print(f"{len(rows)} KVM offers (max. 500), {cfg['disk']} GB SSD. USD/h, Traffic USD/GB.")
     print("Offer     CC   GPU                VRAM   RAM vCPU    DL/UL       VM     SSD   Total   In/Out")
     for i, r in enumerate(sorted(rows, key=lambda x: x["dph_total"])):
@@ -86,15 +95,15 @@ def guest(script):
                            text=True, timeout=60).strip()
 
 
-def display():
-    """Install a verified virtual monitor only if the Windows VM is headless."""
+def display(audio=False):
+    """Check the monitor or playback endpoint and install only when missing."""
     command = ssh()
     command[0] = "scp"
     command[command.index("-p")] = "-P"
     target = command.pop()
     path = "C:/ProgramData/VastWindows/Install-Display.ps1"
     sp.run(command + [str(ROOT / "Install-Display.ps1"), target + ":" + path], check=True)
-    sp.run(ssh() + ["powershell -NoProfile -ExecutionPolicy Bypass -File " + path],
+    sp.run(ssh() + ["powershell -NoProfile -ExecutionPolicy Bypass -File " + path + (" -Audio" if audio else "")],
            check=True, timeout=240)
 
 
@@ -113,28 +122,35 @@ def setup():
     save()
     if input("Check display and install a virtual monitor if missing? [Y/n] ").lower() != "n":
         display()
+    if input("Check audio and install VB-CABLE if missing? [Y/n] ").lower() != "n":
+        display(True)
     if input("Install the SMB shortcut from private/storage.json? [y/N] ").lower() == "y":
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        if not shell:
-            raise ValueError("Install PowerShell 7 locally for SMB setup.")
-        sp.run([shell, "-NoProfile", "-File", str(ROOT / "Configure-Gaming.ps1"),
-                "-Server", cfg["server"], "-Port", str(cfg["port"]),
-                "-KnownHosts", str(ROOT / cfg["known_hosts"])], check=True)
+        storage()
     if input("Pair Moonlight? [Y/n] ").lower() != "n":
         pair()
+
+
+def storage():
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        raise ValueError("Install PowerShell 7 locally for SMB setup.")
+    sp.run([shell, "-NoProfile", "-File", str(ROOT / "Configure-Gaming.ps1"),
+            "-Server", cfg["server"], "-Port", str(cfg["port"]),
+            "-KnownHosts", str(ROOT / cfg["known_hosts"])], check=True)
 
 
 def moon(action, *args):
     return [cfg["moonlight"], action, str(ipaddress.IPv4Address(cfg["tail_ip"])), *args]
 
 
-def pair():
-    ask("moonlight", "Moonlight executable")
+def pair(auto=False):
+    if not auto:
+        ask("moonlight", "Moonlight executable")
     save()
     if sp.run(moon("list"), stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=25).returncode == 0:
         print("Already paired.")
         return
-    if input("App list unavailable. Start a NEW pairing? [y/N] ").lower() != "y":
+    if not auto and input("App list unavailable. Start a NEW pairing? [y/N] ").lower() != "y":
         return
     # Forward Sunshine only through the verified SSH connection.
     with socket.socket() as sock:
@@ -154,13 +170,13 @@ def pair():
                 time.sleep(.25)
         else:
             raise TimeoutError("SSH tunnel")
-        enroll(port)
+        enroll(port, auto)
     finally:
         tunnel.terminate()
         tunnel.wait()
 
 
-def enroll(port):
+def enroll(port, auto):
     # Sunshine uses a self-signed certificate. The SSH host key authenticates the VM.
     session = requests.Session()
     session.trust_env = False
@@ -175,7 +191,7 @@ def enroll(port):
         return response.json()
 
     if not cfg["sunshine_password"]:
-        cfg["sunshine_password"] = getpass.getpass("Sunshine password (blank for a new installation): ")
+        cfg["sunshine_password"] = "" if auto else getpass.getpass("Sunshine password (blank for a new installation): ")
         if not cfg["sunshine_password"]:
             password = secrets.token_urlsafe(27)
             cfg["sunshine_password"] = password
@@ -188,6 +204,8 @@ def enroll(port):
     clients = api("clients/list")["named_certs"]
     if clients:
         print("Existing Sunshine clients:", [item.get("name") for item in clients])
+        if auto:
+            raise RuntimeError("Sunshine already has clients. Use option 3.")
         if input("Only continue for a different client. Continue? [y/N] ").lower() != "y":
             return
     token = api("csrf-token")["csrf_token"]
@@ -221,16 +239,18 @@ def enroll(port):
     sp.run(moon("list"), check=True, timeout=25)
 
 
-def install():
+def install(prompt=input, trust=None):
     """Stage the guest installer only on an explicitly selected fresh Linux VM."""
-    host = str(ipaddress.IPv4Address(input("Fresh Linux guest IP: ").strip()))
-    port = int(input("Direct SSH port: "))
+    host = str(ipaddress.IPv4Address(prompt("Fresh Linux guest IP: ").strip()))
+    port = int(prompt("Direct SSH port: "))
     if not 1 <= port <= 65535:
         raise ValueError("Invalid port")
     remote = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=yes", "root@" + host]
+    if trust:
+        remote[1:1] = ["-o", 'UserKnownHostsFile="' + trust.as_posix() + '"', "-o", "BatchMode=yes"]
     sp.run(remote + ["hostname; lsblk; systemd-detect-virt --vm"], check=True)
     warning = f"ERASE {host}:{port}"
-    if input(f"All data on this boot disk will be lost. Type {warning}: ") != warning:
+    if prompt(f"All data on this boot disk will be lost. Type {warning}: ") != warning:
         return
     sp.run(remote + ["bash -s -- --erase-linux"], input=(ROOT / "install.sh").read_bytes(), check=True)
     work = "/var/lib/vast-reinstall"
@@ -248,7 +268,7 @@ def install():
                tail_ip="", sunshine_password="")
     save()
     print("Windows host key saved. The next boot will erase Linux.")
-    if input("Reboot into Windows Setup now? [y/N] ").lower() == "y":
+    if prompt("Reboot into Windows Setup now? [y/N] ").lower() == "y":
         sp.run(remote + ["systemctl reboot"], check=True)
         print("Run Configure Windows after installation completes.")
 
@@ -259,11 +279,11 @@ if __name__ == "__main__":
     cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
-    actions = {"7": display, "6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
+    actions = {"8": lambda: display(True), "7": display, "6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
                "5": lambda: sp.run(moon("stream", "Desktop"))}
     while True:
         choice = "4" if sys.argv[1:] == ["ssh"] else input(
-            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  7 Check display  0 Exit > ")
+            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  7 Check display  8 Check audio  0 Exit > ")
         if choice == "0":
             break
         try:

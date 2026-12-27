@@ -3,7 +3,7 @@ param([switch]$Attach, [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 try {
     $cfg = Get-Content "$PSScriptRoot\storage.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($cfg.Vhdx -notmatch '^H:\\.+\.vhdx$') { throw 'Expected H:\path\disk.vhdx' }
+    if ($cfg.MountVhdx -ne $false -and $cfg.Vhdx -notmatch '^H:\\.+\.vhdx$') { throw 'Expected H:\path\disk.vhdx' }
 
     # Never disconnect an existing drive to make room.
     $mapping = Get-SmbMapping -LocalPath H: -ErrorAction SilentlyContinue
@@ -14,6 +14,7 @@ try {
         $cred = [pscredential]::new($cfg.Username, $secret)
         New-PSDrive H FileSystem $cfg.Share -Credential $cred -Persist -Scope Global | Out-Null
     }
+    if ($cfg.MountVhdx -eq $false) { Write-Host "H: connected."; return }
     $file = Get-Item -LiteralPath $cfg.Vhdx
     Write-Host "H: connected. Image size: $($file.Length) bytes."
     if ($CheckOnly) { return }

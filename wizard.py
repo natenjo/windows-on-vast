@@ -1,0 +1,304 @@
+"""Local-only Windows gaming wizard. Start with python wizard.py."""
+import base64
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess as sp
+import threading
+import time
+import webbrowser
+
+from flask import Flask, abort, request, send_file
+import requests
+import gaming as g
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 32768
+token = secrets.token_urlsafe(32)
+lock = threading.Lock()
+storage_path = g.PRIVATE / "storage.json"
+job_path = g.PRIVATE / "deployment.json"
+catalog = {}
+revision = None
+state = {"stage": "idle", "message": ""}
+root = "http://127.0.0.1:8765"
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+
+
+def write(path, data):
+    tmp = path.with_suffix(".new")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf8")
+    tmp.replace(path)
+
+
+def init():
+    os.umask(0o077)
+    g.PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    g.cfg = read(g.ROOT / "config.example.json") | read(g.CONFIG)
+
+
+@app.before_request
+def protect():
+    if request.host != root.split("//")[1]:
+        abort(403)
+    if request.method == "POST" and (
+        request.headers.get("Origin") != root or not request.is_json or
+        not secrets.compare_digest(request.headers.get("X-Wizard", ""), token)
+    ):
+        abort(403)
+
+
+@app.after_request
+def headers(response):
+    response.headers.update({"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                             "Referrer-Policy": "no-referrer",
+                             "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"})
+    return response
+
+
+@app.get("/")
+def index():
+    return send_file(g.ROOT / "wizard.html")
+
+
+@app.get("/wizard.js")
+def script():
+    return send_file(g.ROOT / "wizard.js", mimetype="text/javascript")
+
+
+def vast(method, url, **kwargs):
+    r = requests.request(method, "https://console.vast.ai/api/v0/" + url,
+                         headers={"Authorization": "Bearer " + g.cfg["vast_api_key"]},
+                         allow_redirects=False, timeout=30, **kwargs)
+    r.raise_for_status()
+    return r.json()
+
+
+def quote(row):
+    return {key: row.get(key) for key in (
+        "id", "machine_id", "gpu_name", "gpu_ram", "cpu_name", "cpu_cores_effective",
+        "cpu_ram", "disk_space", "geolocation", "inet_down", "inet_up", "reliability",
+        "dph_base", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")}
+
+
+def check_offer(row):
+    c = g.cfg
+    return (row.get("vms_enabled") and row["num_gpus"] == 1 and
+            row["gpu_ram"] >= 1000*c["vram"] and row["cpu_ram"] >= 1000*c["ram"] and
+            row["inet_down"] >= c["download"] and row["inet_up"] >= c["upload"] and
+            row["cpu_cores_effective"] >= c["cores"] and row["disk_space"] >= c["disk"])
+
+
+def progress(message, stage="working", **extra):
+    global state
+    state = dict(stage=stage, message=message, **extra)
+
+
+def wait_for(probe, minutes):
+    deadline = time.monotonic() + minutes * 60
+    while time.monotonic() < deadline:
+        try:
+            result = probe()
+            if result:
+                return result
+        except (sp.SubprocessError, requests.ConnectionError, requests.Timeout):
+            pass
+        time.sleep(10)
+    raise TimeoutError("Timed out. Check the rental and its logs before retrying.")
+
+
+def find_guest(job):
+    item = vast("GET", f"instances/{job['id']}/")["instances"]
+    if int(item["machine_id"]) != job["machine"]:
+        raise ValueError("Unexpected machine ID.")
+    ports = (item.get("ports") or {}).get("22/tcp")
+    if item["actual_status"] != "running" or not ports:
+        return
+    host = str(ipaddress.IPv4Address(item["public_ipaddr"]))
+    port = int(ports[0]["HostPort"])
+    raw = sp.check_output(["ssh-keyscan", "-T", "6", "-p", str(port), "-t", "ed25519", host],
+                          timeout=15, stderr=sp.DEVNULL)
+    if not raw.strip():
+        return
+    path = g.PRIVATE / f"linux-{job['id']}.hosts"
+    path.write_bytes(raw)
+    fingerprint = sp.check_output(["ssh-keygen", "-lf", str(path)], text=True).split()[1]
+    return host, port, path, fingerprint
+
+
+def windows_ready():
+    raw = g.guest(r"Get-Content 'C:\ProgramData\VastWindows\state.json' -Raw")
+    status = json.loads(raw)
+    if status.get("error"):
+        raise ValueError("Windows setup reported an error. Check setup.log.")
+    return status["complete"]
+
+
+def set_login(job):
+    # Never place the password in arguments, the public repo or the browser.
+    path = g.PRIVATE / f"login-{job['id']}.json"
+    login = read(path) or {"user": "vast", "password": secrets.token_urlsafe(20) + "Aa1!"}
+    write(path, login)
+    cmd = "$ErrorActionPreference='Stop';Set-LocalUser vast -Password (ConvertTo-SecureString ([Console]::ReadLine()) -AsPlainText -Force)"
+    encoded = base64.b64encode(cmd.encode("utf-16le")).decode()
+    sp.run(g.ssh() + ["powershell -NoProfile -NonInteractive -EncodedCommand " + encoded],
+           input=login["password"] + "\n", text=True, check=True, timeout=40)
+
+
+def configure(job):
+    progress("Waiting for Windows, NVIDIA and Sunshine. This may take 30 minutes.")
+    wait_for(windows_ready, 60)
+    set_login(job)
+    progress("Checking the virtual monitor and audio output.")
+    g.display()
+    g.display(True)
+    if job["smb"]:
+        progress("Installing the storage shortcut.")
+        g.storage()
+    ts = r"& 'C:\Program Files\Tailscale\tailscale.exe' "
+    status = g.guest("(" + ts + "status --json | ConvertFrom-Json).BackendState")
+    if status != "Running":
+        output = g.guest("$ErrorActionPreference='Continue';" + ts +
+                         'up --unattended --timeout=8s 2>&1 | % { "$_" }')
+        link = re.search(r"https://login\.tailscale\.com/a/[A-Za-z0-9_-]+", output)
+        if not link:
+            raise ValueError("No login link returned. Use console option 2.")
+        progress("Approve the VM in your browser.", link=link.group())
+    ip = wait_for(lambda: g.guest(ts + "ip -4"), 15)
+    g.cfg["tail_ip"] = str(ipaddress.IPv4Address(ip))
+    g.save()
+    if job["pair"]:
+        progress("Pairing the local Moonlight client with Sunshine.")
+        g.pair(auto=True)
+    progress(f"Ready at {ip}. Windows login: private/login-{job['id']}.json. "
+             "Use option 5 in gaming.py to stream.", "done")
+
+
+def deploy(job):
+    try:
+        progress(f"Waiting for instance {job['id']} and SSH.")
+        host, port, path, fingerprint = wait_for(lambda: find_guest(job), 20)
+        approval.clear()
+        progress(f"Verify the Linux SSH key for {host}:{port} before erasing this fresh VM: {fingerprint}",
+                 "verify", fingerprint=fingerprint)
+        if not approval.wait(1800):
+            raise TimeoutError("SSH key confirmation timed out.")
+        progress("Preparing Windows on the new rental and pinning the Windows SSH key.")
+        answers = iter([host, str(port), f"ERASE {host}:{port}", "y"])
+        g.install(lambda _: next(answers), path)
+        configure(job)
+    except Exception as exc:
+        # Process arguments and guest output may contain private information.
+        progress(f"{state['message']} — {type(exc).__name__}. Check instance {job['id']} "
+                 "in Vast. Charges continue. Do not book again.", "error")
+
+
+approval = threading.Event()
+
+
+def rent(data):
+    if data.get("revision") != revision:
+        raise ValueError("Search again before booking.")
+    selected = catalog.get(int(data["id"]))
+    if not selected or data.get("confirmation") != f"RENT {selected['id']}":
+        raise ValueError("Confirm the selected rental.")
+    current = next((r for r in g.offers(g.cfg) if r["id"] == selected["id"]), None)
+    # Live throughput and free capacity fluctuate. Recheck minima and exact charges.
+    fixed = ("machine_id", "gpu_name", "cpu_name", "geolocation", "dph_base",
+             "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total")
+    if not current or not check_offer(current) or any(current[k] != selected[k] for k in fixed):
+        raise ValueError("Offer changed or unavailable. Search again.")
+    if not all(shutil.which(tool) for tool in ("ssh", "ssh-keyscan", "ssh-keygen", "scp")):
+        raise ValueError("Install OpenSSH first.")
+    if data["pair"] and not shutil.which(g.cfg["moonlight"]):
+        raise ValueError("Set the Moonlight executable path in private/config.json.")
+    if data["smb"]:
+        if not (shutil.which("powershell") or shutil.which("pwsh")):
+            raise ValueError("Install PowerShell for SMB setup.")
+        old = read(storage_path)
+        share = data["share"].strip()
+        user = data["user"].strip()
+        password = data["password"]
+        if not password and (share, user) == (old.get("Share"), old.get("Username")):
+            password = old.get("Password")
+        if not re.fullmatch(r"\\\\[^\\]+\\.+", share) or not user or not password:
+            raise ValueError("Enter a UNC share, username and password. Changed shares require a password.")
+        if data["vhdx"] and not re.fullmatch(r"H:\\.+\.vhdx", data["path"], re.I):
+            raise ValueError("Expected H:\\path\\disk.vhdx")
+        write(storage_path, dict(Share=share, Username=user, Password=password,
+                                 Vhdx=data["path"], MountVhdx=data["vhdx"]))
+    # Consume the selection before the network call. Never retry a paid PUT.
+    catalog.clear()
+    payload = dict(client_id="me", image="vastai/kvm:ubuntu_terminal",
+                   runtype="ssh_direct", disk=g.cfg["disk"], label="Windows Gaming",
+                   template_hash_id="bd5df81513efccd9b0751c72326acb9b")
+    progress("Booking requested. Verify your Vast account before any retry.", "error")
+    result = vast("PUT", f"asks/{selected['id']}/", json=payload)
+    if not result.get("success") or not result.get("new_contract"):
+        raise ValueError("Booking not confirmed. Check Vast before retrying.")
+    job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
+               smb=data["smb"], pair=data["pair"])
+    if g.CONFIG.exists():
+        write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
+    write(job_path, job)
+    progress(f"Booked instance {job['id']}.")
+    threading.Thread(target=deploy, args=(job,), daemon=True).start()
+    return state
+
+
+@app.post("/api/<action>")
+def api(action):
+    global revision
+    data = request.get_json()
+    if action == "status":
+        return state
+    with lock:
+        try:
+            if action == "approve" and state["stage"] == "verify" and data.get("key") == state["fingerprint"]:
+                approval.set()
+                return {"ok": True}
+            if state["stage"] in ("verify", "working"):
+                return state
+            if action == "init":
+                st = read(storage_path)
+                return dict(key=bool(g.cfg["vast_api_key"]), fields={k:g.cfg[k] for k in g.FIELDS},
+                            share=st.get("Share", ""), user=st.get("Username", ""),
+                            path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
+                            vhdx=st.get("MountVhdx", True), last=read(job_path).get("id"))
+            if action == "search":
+                catalog.clear()
+                if data.get("key"):
+                    g.cfg["vast_api_key"] = data["key"].strip()
+                for key in g.FIELDS:
+                    value = int(data[key])
+                    if not (100 if key == "disk" else 0) <= value <= 1000000:
+                        raise ValueError("Invalid filter.")
+                    g.cfg[key] = value
+                rows = g.offers(g.cfg)
+                g.save()
+                catalog.update({r["id"]:quote(r) for r in rows if check_offer(r)})
+                revision = secrets.token_hex(12)
+                return {"rows":list(catalog.values()), "revision":revision}
+            if action == "rent":
+                return rent(data)
+            abort(404)
+        except requests.RequestException:
+            return {"error":"Vast API error. Check access and the instance list before retrying."}, 400
+        except (ValueError, KeyError, OSError) as exc:
+            return {"error":str(exc)}, 400
+
+
+if __name__ == "__main__":
+    from werkzeug.serving import make_server
+    init()
+    server = make_server("127.0.0.1", 8765, app, threaded=True)
+    url = root + "/#" + token
+    print("Private local link:", url, flush=True)
+    webbrowser.open(url)
+    server.serve_forever()

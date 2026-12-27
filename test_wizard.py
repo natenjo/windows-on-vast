@@ -1,0 +1,59 @@
+"""Run with python -m unittest. No network calls, rentals or guest changes."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import wizard as w
+
+
+class BookingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        cfg = w.read(w.g.ROOT / "config.example.json")
+        self.enterContext(patch.multiple(w.g, PRIVATE=home, CONFIG=home/"config.json",
+                                         cfg=cfg, create=True))
+        self.enterContext(patch.multiple(w, storage_path=home/"storage.json",
+                                         job_path=home/"job.json", catalog={}, state={"stage":"idle"}))
+        self.enterContext(patch.object(w.shutil, "which", return_value="test"))
+        self.book = self.enterContext(patch.object(w, "vast", return_value={"success":True,"new_contract":45}))
+        self.enterContext(patch.object(w.threading, "Thread"))
+        self.row = dict(id=42, machine_id=123, num_gpus=1, vms_enabled=True, gpu_name="RTX 5080",
+                        gpu_ram=16384, cpu_ram=64000, cpu_cores_effective=12, disk_space=300,
+                        inet_down=700, inet_up=300, dph_base=.2, storage_total_cost=.03,
+                        dph_total=.23, inet_down_cost=0, inet_up_cost=.01, cpu_name="test", geolocation="SE")
+        self.enterContext(patch.object(w.g, "offers", return_value=[self.row]))
+        self.client = w.app.test_client()
+        self.headers = {"Origin":w.root, "X-Wizard":w.token}
+        rev = self.post("search", {k:cfg[k] for k in w.g.FIELDS}).json["revision"]
+        self.data = dict(id=42, revision=rev, confirmation="RENT 42", pair=False, smb=False)
+
+    def post(self, action, data):
+        return self.client.post("/api/"+action, base_url=w.root, headers=self.headers, json=data)
+
+    def test_paid_request_once(self):
+        self.assertEqual(self.post("rent", self.data).status_code, 200)
+        self.post("rent", self.data)
+        self.book.assert_called_once()
+        self.assertEqual(self.book.call_args.kwargs["json"]["disk"], 100)
+        self.assertEqual(w.read(w.job_path)["id"], 45)
+
+    def test_price_and_confirmation(self):
+        self.assertEqual(self.post("rent", self.data | {"confirmation":""}).status_code, 400)
+        self.row["inet_up_cost"] = .5
+        self.assertEqual(self.post("rent", self.data).status_code, 400)
+        self.book.assert_not_called()
+
+    def test_foreign_origin(self):
+        self.headers["Origin"] = "https://example.org"
+        self.assertEqual(self.post("rent", self.data).status_code, 403)
+        self.book.assert_not_called()
+
+    def test_storage(self):
+        data = self.data | dict(smb=True, share=r"\\server\share", user="joe", password="dummy",
+                                vhdx=False, path="")
+        self.assertEqual(self.post("rent", data).status_code, 200)
+        self.assertFalse(w.read(w.storage_path)["MountVhdx"])
+        self.assertNotIn("dummy", str(self.book.call_args))

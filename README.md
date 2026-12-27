@@ -1,22 +1,44 @@
 <!-- SPDX-License-Identifier: ISC -->
 # Windows gaming on Vast.ai
 
-Run **gaming.py on your own computer** to find a Vast.ai KVM rental, prepare Windows, connect Tailscale, configure optional storage and pair your local Moonlight client with Sunshine. The Linux and Windows scripts are guest helpers called by the local wizard.
+Start **wizard.py on your own computer** to search and rent a Vast.ai KVM guest, install Windows and pair your local Moonlight client. The browser connects only to a local Python server. The server calls Vast, SSH and the guest helpers.
 
-**Already running Windows from this project? Start with option 2. Option 6 destroys the Linux boot disk.** Renting and stopping instances remain manual actions in the Vast console. Searching never creates a charge.
+**Already running Windows?** Use the console below for your existing machine. Renting creates a new paid instance. The fresh installation replaces Linux and erases its boot disk.
 
 ## Start locally
 
-Install Python 3.10+, OpenSSH (ssh and scp), Tailscale and Moonlight Qt with CLI support. Sign in to Tailscale locally. Optional SMB provisioning also requires local PowerShell (pwsh on macOS/Linux). Run these commands from a terminal:
+Install Python 3.10+, OpenSSH (ssh, scp, ssh-keyscan and ssh-keygen), Tailscale and Moonlight Qt with CLI support. Sign in to Tailscale locally. Optional SMB provisioning also requires local PowerShell (pwsh on macOS/Linux). Run these commands from a terminal:
 
 ```sh
 git clone https://github.com/natenjo/windows-on-vast.git
 cd windows-on-vast
 python -m pip install -r requirements.txt
-python gaming.py
+python wizard.py
 ```
 
-Use python3 if required. The wizard loads [config.example.json](config.example.json) as defaults and saves overrides in **private/config.json**. Enter the Vast API key when searching or set vast_api_key in that private file. Use a key scoped to offer search. The key stays on your computer. The wizard tracks one VM at a time. Back up your private settings before switching guests.
+On Windows you can also double-click **Wizard.cmd** after installing dependencies. Use Python 3.11+ to run the optional tests. Keep the terminal open. The browser uses a private link on 127.0.0.1:8765. Do not share that link. Only run one deployment at a time.
+
+## Rent and deploy in the browser
+
+1. Add your SSH public key to the Vast account first. Your SSH agent or default key must work without password prompts. Have a Vast API key with offer search, instance creation and instance read permissions ready. The wizard saves it to **private/config.json** after a successful search. See [config.example.json](config.example.json) for the defaults. If Moonlight is outside PATH, set moonlight to the full executable path there before renting.
+2. Enter the disk size and minimum RAM, VRAM, effective vCPU and bandwidth. Search is free. Filter results by location or hardware. Choose a compatible NVIDIA GeForce machine. Check both hourly cost and traffic rates.
+3. Optionally select SMB and a writable NTFS VHDX. Saved values are suggested. Leave the password blank only to reuse it for the same share and username. Optionally enable local Moonlight pairing.
+4. Type **RENT followed by the offer ID** and click **Rent and set up Windows**. The wizard checks current pricing before submitting a paid [Vast rental request](https://docs.vast.ai/api-reference/instances/create-instance). It will not automatically retry the request. If the result is uncertain, check the Vast console before booking again.
+5. Verify the Linux SSH fingerprint against a trusted console for that new machine before approving disk replacement. The wizard prepares Windows, saves its SSH host key, reboots the new guest, waits for setup, sets a unique login password and checks display and audio.
+6. Approve Tailscale in the browser. The wizard can then exchange a pairing PIN with the local Moonlight client. Start Desktop in Moonlight or use console option 5. Open the storage shortcut inside Windows to map drives.
+
+Closing the wizard does **not** stop billing. Stop or destroy the instance from Vast when done. If interrupted, check private/deployment.json and the Vast instance list before continuing. The wizard does not resume a partially completed installation automatically. A new rental backs up the previous connection config to private/before-INSTANCE_ID.json.
+
+## Windows login
+
+- **Username:** `vast`. Choose password sign-in on the Windows lock screen.
+- **Web deployments:** Open **private/login-INSTANCE_ID.json** on the computer that ran the wizard. Replace INSTANCE_ID with the numeric Vast instance ID. This file is created when Windows provisioning completes. Keep it private.
+- **Older or console-only installations:** The installer initially generates a random password. Use the SSH shortcut and run `net user vast *` to set a new password interactively if you do not know it.
+- SSH uses public keys. Sunshine has its own credentials. Neither the API key nor the Tailscale login is the Windows password.
+
+## Existing VM and console tools
+
+Run `python gaming.py` from the repository. The console uses the same private configuration. The following options are independent of the browser.
 
 | Option | What it does |
 |---|---|
@@ -24,6 +46,7 @@ Use python3 if required. The wizard loads [config.example.json](config.example.j
 | 6 Install Windows | Stage the installer on a fresh Linux KVM guest, pin its future Windows SSH key and offer to reboot. |
 | 2 Configure Windows | Connect over SSH, sign in to Tailscale, check for a monitor, optionally install the storage shortcut and pair Moonlight. |
 | 7 Check display | Check an existing Windows guest and add a virtual display only if no working monitor is present. |
+| 8 Check audio | Check the playback endpoint and install VB-CABLE only if missing. |
 | 3 Pair | Check the Moonlight app list or pair an additional client. |
 | 4 SSH | Open a Windows shell as vast. Also available via python gaming.py ssh or SSH.cmd on Windows. |
 | 5 Desktop | Launch the Desktop stream over Tailscale. |
@@ -33,7 +56,7 @@ Use python3 if required. The wizard loads [config.example.json](config.example.j
 
 Search returns up to 500 rentable single-GPU on-demand VM offers sorted by VM plus disk price. CC is the country code. DL/UL are host download/upload in Mbit/s. VM, SSD and Total are USD per hour for the selected capacity. In/Out are additional USD per GB transferred. Streaming mostly uses outbound traffic. A low hourly rate can be offset by high outbound charges.
 
-Rent the selected offer in Vast with an x86-64 Ubuntu **KVM** image, at least 100 GB of disk, a compatible GeForce GPU and your SSH public key. Verify the direct Linux host key before connecting with ssh -p PORT root@IP. Option 6 requires that trusted entry in your normal known_hosts file. The SSH agent or default key must work without password prompts.
+For a console-only installation, rent the selected offer manually in Vast with an x86-64 Ubuntu **KVM** image, at least 100 GB of disk, a compatible GeForce GPU and your SSH public key. Verify the direct Linux host key before connecting with ssh -p PORT root@IP. Option 6 requires that trusted entry in your normal known_hosts file. The SSH agent or default key must work without password prompts.
 
 ## Install on a fresh guest
 
@@ -58,9 +81,13 @@ Approve the Tailscale login link in your browser when requested. Select the loca
 
 A successful app list verifies pairing only. If Moonlight reports **503** during capture initialization, run option 7. Option 2 offers the same check by default. The helper uses administrator SSH to install [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) on headless x64 guests. It verifies the archive SHA-256 and signed catalog, temporarily adds the pinned SignPath leaf certificate to Trusted Publishers during driver staging if needed, removes that temporary entry in a finally block, preserves existing display settings and restarts Sunshine after the new monitor appears. This can interrupt a stream. If a monitor is present already, it skips installation. Check the Sunshine log and NVIDIA driver if capture still fails. Stop the VM in Vast after gaming to avoid continued compute charges. Disk charges can continue.
 
+## Sound on headless Windows
+
+The browser deployment and console option 2 check Windows audio. Option 8 repairs an existing VM. If no working playback endpoint exists, the helper downloads [VB-CABLE](https://vb-audio.com/Cable/) from its publisher, checks the pinned SHA-256 and Microsoft-signed catalog, creates the audio device and restarts Sunshine. Reconnect Moonlight after installation. Select Speakers (VB-Audio Virtual Cable) if you have multiple outputs. The driver is subject to its publisher's licensing terms.
+
 ## Optional SMB storage
 
-Copy [storage.example.json](storage.example.json) to private/storage.json and edit the UTF-8 JSON. Keep the API key out of this file. Option 2 uploads only the storage configuration and helper over verified SSH. On the Windows desktop open **Hetzner H + S** and accept elevation. H: maps the share and S: attaches the configured NTFS VHDX read/write. Use only one writer. Eject the virtual disk before disconnecting storage. The helper never formats a disk.
+For console setup, copy [storage.example.json](storage.example.json) to private/storage.json and edit the UTF-8 JSON. Keep the API key out of this file. Option 2 uploads only the storage configuration and helper over verified SSH. On the Windows desktop open **Hetzner H + S** and accept elevation. H: maps the share and, unless MountVhdx is false, S: attaches the configured NTFS VHDX read/write. Use only one writer. Eject the virtual disk before disconnecting storage. The helper never formats a disk.
 
 The ignored private/ directory contains plaintext credentials. Restrict its permissions to your account. The guest storage settings are readable by vast, administrators and SYSTEM. The optional standalone Configure-Gaming.ps1 -JoinTailscale workflow also supports a single-use private/tailscale.key file. The Python wizard uses interactive browser sign-in.
 
