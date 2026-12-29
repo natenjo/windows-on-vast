@@ -20,6 +20,7 @@ class BookingTests(unittest.TestCase):
                                          job_path=home/"job.json", catalog={}, active_instance=None,
                                          state={"stage":"idle","message":"","events":[]}))
         self.enterContext(patch.object(w.shutil, "which", return_value="test"))
+        self.enterContext(patch.object(w, "registered_guest_ssh_key", return_value="ssh-ed25519 test"))
         self.book = self.enterContext(patch.object(w, "vast", return_value={"success":True,"new_contract":45}))
         self.enterContext(patch.object(w.threading, "Thread"))
         self.row = dict(id=42, machine_id=123, num_gpus=1, vms_enabled=True, gpu_name="RTX 5080",
@@ -40,7 +41,9 @@ class BookingTests(unittest.TestCase):
         self.post("rent", self.data)
         self.book.assert_called_once()
         self.assertEqual(self.book.call_args.kwargs["json"]["disk"], 100)
-        self.assertEqual(self.book.call_args.kwargs["json"]["env"], {"-p 41641:41641/udp": "1"})
+        self.assertEqual(self.book.call_args.kwargs["json"]["env"], {
+            "-p 22:22": "1", "-p 41641:41641/udp": "1", "SSH_PUBLIC_KEY": "ssh-ed25519 test"
+        })
         self.assertEqual(w.read(w.job_path)["id"], 45)
         self.assertTrue(w.read(w.g.PRIVATE/"history"/"45.json")["events"])
 
@@ -88,3 +91,121 @@ class BookingTests(unittest.TestCase):
         self.assertEqual(self.post("preferences", dict(timezone="Berlin", keyboard="German (Germany)")).status_code, 200)
         self.assertEqual(w.read(w.g.CONFIG)["timezone"], "Berlin")
         self.assertEqual(self.post("preferences", dict(timezone="unknown", keyboard="invalid")).status_code, 400)
+
+    def test_ubuntu_accepts_many_single_core_sockets(self):
+        endpoint = ("127.0.0.1", 22, Path("known_hosts"), "SHA256:test", 41759)
+        topology = {"cpu_count": 5, "sockets": 5, "cores_per_socket": 1,
+                    "threads_per_core": 1, "vast_advertised_vcpus": 6}
+        environment = {"compatible": True, "vm": "kvm", "container": "none",
+                       "pid1": "systemd", "systemd_state": "running"}
+        network = {"assessment": "UDP is available", "udp_outbound": True}
+        verified = "\n".join((
+            "UBUNTU=Ubuntu 26.10", "KERNEL=7.3.0-23-generic",
+            "NVIDIA=NVIDIA GeForce RTX 3070, 620.73.04", "TAILSCALED=active",
+            "DISPLAY_MANAGER=active", "SESSION_TYPE=x11", "XDG_CONFIG_WRITABLE=active",
+            "XFCONF_DAEMON=active", "XFCE_SESSION=active", "VIRTUAL_DISPLAY=1920x1080@60",
+            "SUNSHINE_PROCESS=active", "SUNSHINE_H264_NVENC=active",
+            "SUNSHINE_HEVC_NVENC=active", "AUDIO_MONITOR=available", "SUNSHINE_UI=401", ""))
+        login_file = w.g.ROOT / "private" / "linux-login-test.json"
+
+        with patch.object(w, "find_guest", return_value=endpoint), \
+             patch.object(w, "wait_for", side_effect=lambda probe, minutes: probe()), \
+             patch.object(w, "linux_environment_preflight", return_value=environment), \
+             patch.object(w, "linux_cpu_topology", return_value=topology), \
+             patch.object(w, "tailscale_linux_preflight", return_value=network), \
+             patch.object(w, "save_host_observation"), \
+             patch.object(w, "stage_ubuntu_26_10", return_value=endpoint), \
+             patch.object(w, "ubuntu_setup_script", return_value=login_file), \
+             patch.object(w, "configure_ubuntu_sunshine", return_value="example-password"), \
+             patch.object(w, "ubuntu_sunshine_login_works", return_value=True), \
+             patch.object(w, "linux_command", return_value=w.sp.CompletedProcess([], 0, "", "")), \
+             patch.object(w, "verify_ubuntu_setup", return_value=w.sp.CompletedProcess([], 0, verified, "")), \
+             patch.object(w, "ubuntu_tailscale_login", return_value=(
+                 "Approve this VM in Tailscale.", "awaiting_tailscale", "https://login.tailscale.com/a/test"
+             )), \
+             patch.object(w, "auto_destroy_unsuitable_cpu_instance") as destroy, \
+             patch.object(w, "progress") as progress, patch.object(w.pref, "update") as update:
+            w.active_run = 1
+            w.deploy({"id": 77, "machine": 123, "host_id": 456, "vcpus": 6,
+                      "os_target": "ubuntu-26.10", "smb": False})
+
+        destroy.assert_not_called()
+        self.assertTrue(any(call.kwargs.get("status") == "awaiting_tailscale" for call in update.call_args_list))
+        self.assertEqual(progress.call_args.kwargs["link"], "https://login.tailscale.com/a/test")
+        self.assertTrue(any("Username: vast · Password: example-password" in call.args[0]
+                            for call in progress.call_args_list))
+
+    def test_running_rental_includes_direct_ssh_command(self):
+        rental = {"id": 45, "actual_status": "running", "public_ipaddr": "192.0.2.10",
+                  "ports": {"22/tcp": [{"HostPort": "28296"}], "41641/udp": [{"HostPort": "28995"}]}}
+        with patch.object(w, "list_instances", return_value=[rental]):
+            self.assertEqual(self.post("instances", {}).json["instances"][0]["ssh_command"],
+                             "ssh -p 28296 root@192.0.2.10")
+            rental["actual_status"] = "stopped"
+            self.assertNotIn("ssh_command", self.post("instances", {}).json["instances"][0])
+
+    def test_tailscale_login_link_is_recorded_in_the_private_log(self):
+        started = w.pref.now()
+        w.pref.update(45, started=started, hardware={})
+        link = "https://login.tailscale.com/a/test"
+        with patch.multiple(w, active_instance=45, active_started=started, active_run=1):
+            w.progress("Approve the VM.", "done", link=link)
+            self.assertEqual(self.post("status", {}).json["events"][-1]["link"], link)
+            self.assertIn(link, w.deployment_log_path(45).read_text(encoding="utf-8"))
+
+
+class UbuntuInstallerTests(unittest.TestCase):
+    def test_candidate_key_is_saved_only_for_the_expected_guest(self):
+        scan = w.sp.CompletedProcess([], 0, b"[127.0.0.1]:2222 ssh-ed25519 test\n", b"")
+        keygen = w.sp.CompletedProcess([], 0, "256 SHA256:test guest (ED25519)\n", "")
+        with TemporaryDirectory() as folder, patch.object(w, "ssh_tool", side_effect=str):
+            path = Path(folder) / "alpine-8.hosts"
+            for previous_key, should_verify, should_save in (
+                ("SHA256:test", False, False),
+                ("SHA256:previous", True, False),
+                ("SHA256:previous", True, True),
+            ):
+                with self.subTest(previous_key=previous_key, should_save=should_save):
+                    with patch.object(w.sp, "run", side_effect=[scan, keygen]), \
+                         patch.object(w, "linux_command", return_value=w.sp.CompletedProcess(
+                             [], 0 if should_save else 1, "ALPINE_READY\n" if should_save else "", ""
+                         )) as remote, \
+                         patch.object(w, "progress"), \
+                         patch.object(w, "vast", return_value={"instances": {
+                             "machine_id": 7, "actual_status": "running", "public_ipaddr": "127.0.0.1",
+                             "ports": {"22/tcp": [{"HostPort": "2222"}]},
+                         }}), patch.object(w.g, "PRIVATE", Path(folder)), \
+                         patch.object(w, "wait_for", side_effect=lambda probe, minutes: probe()):
+                        endpoint = w.wait_for_ubuntu_guest(
+                            {"id": 8, "machine": 7, "ssh_pin_phase": "alpine"}, previous_key,
+                            name="the Alpine installer", probe="test -s /etc/alpine-release\n",
+                            ready_marker="ALPINE_READY", minutes=20)
+                        self.assertEqual(remote.called, should_verify)
+                        self.assertEqual(bool(endpoint), should_save)
+                        self.assertEqual(path.exists(), should_save)
+
+    def test_timeout_reports_closed_ssh_and_latest_console_boot(self):
+        def find_guest(job, *, previous_boot_key, report, verify):
+            report("SSH port 28956: the connection was closed during the SSH handshake.")
+
+        def expired(probe, minutes):
+            probe()
+            raise TimeoutError("Generic timeout")
+
+        console = w.requests.Response()
+        console.status_code = 200
+        console._content = (
+            b"Alpine Init\n***** HOLD 2 *****\nAlpine Init\n"
+            b"Installing packages to root filesystem: ok.\n"
+        )
+        with patch.object(w, "find_guest", side_effect=find_guest), \
+             patch.object(w, "wait_for", side_effect=expired), patch.object(w, "progress"), \
+             patch.object(w, "vast", return_value={"result_url": "https://example.test/console"}), \
+             patch.object(w.requests, "get", return_value=console):
+            with self.assertRaises(TimeoutError) as error:
+                w.wait_for_ubuntu_guest({"id": 8}, "SHA256:previous",
+                                        name="the Alpine installer", probe="exit 0",
+                                        ready_marker="ALPINE_READY", minutes=20)
+        self.assertIn("within 20 minutes", str(error.exception))
+        self.assertIn("connection was closed", str(error.exception))
+        self.assertIn("Alpine installed its initial packages", str(error.exception))

@@ -3,6 +3,44 @@ const token = location.hash.slice(1) || sessionStorage.wizard;
 sessionStorage.wizard = token;
 history.replaceState(null, "", "/");
 let entries = [], revision, offers = [], selected, selectedExisting, currentPage = 0, keyPreview = "";
+let wireguardAvailable = false;
+const osNames = {"windows11":"Windows 11","windows-server-2025":"Windows Server 2025","ubuntu-26.10":"Ubuntu 26.10"};
+function selectedOs(){return $("osTarget").value||"windows11";}
+function selectedNetwork(){return selectedOs()==="ubuntu-26.10"?($("networkMode").value||"tailscale"):"tailscale";}
+function updateOsUi(){
+  const ubuntu=selectedOs()==="ubuntu-26.10";
+  const server2025=selectedOs()==="windows-server-2025";
+  const osName=osNames[selectedOs()];
+  if(!wireguardAvailable&&selectedNetwork()==="fritz-wireguard")$("networkMode").value="tailscale";
+  const wireguard=ubuntu&&selectedNetwork()==="fritz-wireguard";
+  $("osSummary").textContent=ubuntu
+    ?"Fresh Ubuntu 26.10 with an Xfce/X11 desktop. The entire Linux system disk is erased; CPU socket layout is recorded but does not block Ubuntu. Optional storage mounts at /mnt/hetzner-storage-box and /mnt/hetzner-vhdx."
+    :server2025
+      ?"Fresh Windows Server 2025 Datacenter Desktop Experience. The entire Linux system disk is erased; CPU topology is recorded but never blocks this Windows Server install."
+      :"Fresh Windows 11 install. The entire Linux system disk is erased; Windows checks guest CPU topology before installation.";
+  $("networkModeLabel").hidden=!ubuntu;
+  $("networkModeNote").hidden=!ubuntu;
+  $("networkModeNote").textContent=wireguard
+    ?"Uses the saved FRITZ!Box profile as a split tunnel. This profile represents one FRITZ!Box peer; use it for one active Vast VM at a time. Moonlight pairing can run automatically when the tunnel is ready."
+    :"Tailscale requires you to approve the VM in your browser. The Wizard can then pair Moonlight from this computer.";
+  $("pairLabel").hidden=false;
+  $("pairLabel").lastChild.textContent=wireguard
+    ?" Pair Moonlight on this computer when the FRITZ!Box tunnel is ready"
+    :ubuntu?" Pair Moonlight after you sign in to Tailscale"
+    :" Pair Moonlight on this computer after Tailscale sign-in";
+  $("smbText").textContent=ubuntu?"Mount the SMB share at /mnt/hetzner-storage-box":"Install an SMB desktop shortcut (H:)";
+  $("vhdxText").textContent=ubuntu?"Also mount the NTFS VHDX read/write at /mnt/hetzner-vhdx":"Also mount one NTFS VHDX read/write as S:";
+  $("rent").textContent=selectedExisting?`Install ${osName} on existing instance`:`Rent and install ${osName}`;
+  if(selectedExisting){
+    $("confirmLabel").textContent=`Type DEPLOY ${selectedExisting} to erase this VM's system disk and install ${osName}`;
+    $("actionHeading").textContent="03 · Review existing rental";
+    $("actionDescription").textContent=`No new Vast rental will be created. The selected ${osName} setup erases the system disk on instance ${selectedExisting}. Existing data on that disk will be lost. The Wizard checks that the endpoint is a KVM guest and tests UDP before any disk change.${server2025?" It records CPU topology but does not reject the layout.":ubuntu?" It records CPU topology without blocking Ubuntu.":" It blocks unsupported Windows 11 CPU layouts before erasing the disk."}`;
+  }else if(selected){
+    $("confirmLabel").textContent=`Type RENT ${selected} to confirm`;
+    $("actionHeading").textContent="03 · Review and rent";
+    $("actionDescription").textContent=`Starts a paid rental. Before changing the disk, the Wizard verifies KVM/systemd${ubuntu&&wireguard?" and validates the saved FRITZ!Box WireGuard profile":" and tests Tailscale UDP"}${server2025?"; CPU topology is recorded but does not block Windows Server 2025":ubuntu?"; CPU topology is recorded but does not block Ubuntu":"; Windows 11 CPU topology is checked before disk changes"}. The selected ${osName} installer erases the guest's Linux system disk. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.`;
+  }
+}
 let lastStatusResponseAt = 0;
 function updateStatusFreshness(){
   const label=$("statusUpdated");
@@ -34,6 +72,14 @@ async function init(){
     $(id).value=data[id];
   }
   keyPreview = data.key_preview || "";
+  $("osTarget").value=data.os_target||"windows11";
+  wireguardAvailable=!!data.wireguard_available;
+  $("networkMode").value=data.network_mode||"tailscale";
+  $("networkMode").querySelector('option[value="fritz-wireguard"]').disabled=!wireguardAvailable;
+  if(!wireguardAvailable&&selectedNetwork()==="fritz-wireguard")$("networkMode").value="tailscale";
+  updateOsUi();
+  $("osTarget").onchange=updateOsUi;
+  $("networkMode").onchange=updateOsUi;
   $("europeOnly").checked = !!data.europe_only;
   $("key").placeholder = data.key ? `Configured · ${keyPreview} · leave blank or enter a replacement` : "Required for search and rental";
   $("key").required = !data.key;
@@ -86,19 +132,36 @@ function renderInstances(list){
     ];
     for(const [name,value] of values){const row=document.createElement("div");row.className="spec";const key=document.createElement("b");key.textContent=name+":";const val=document.createElement("span");val.textContent=value??"Unknown";row.append(key,val);specs.append(row);}
     card.append(specs);
+    if(item.ssh_command){
+      const sshRow=document.createElement("div");sshRow.className="ssh-command";
+      const command=document.createElement("input");
+      command.readOnly=true;command.value=item.ssh_command;command.spellcheck=false;
+      command.setAttribute("aria-label",`Direct SSH command for instance ${item.id}`);
+      const copy=document.createElement("button");copy.type="button";copy.className="alt";copy.textContent="Copy SSH command";
+      copy.onclick=async()=>{
+        try{
+          await navigator.clipboard.writeText(command.value);
+          copy.textContent="Copied";
+        }catch{
+          command.focus();
+          command.select();
+          copy.textContent="Selected for copying";
+        }
+      };
+      sshRow.append(command,copy);
+      card.append(sshRow);
+    }
     const actions=document.createElement("div");actions.className="instance-actions";
     const image=String(item.image_uuid||item.image_name||"").toLowerCase();
     const isKvm=image.includes("vastai/kvm")||/(^|\/)kvm(?:[:/@]|$)/.test(image);
     const ssh=(item.ports||{})["22/tcp"]||[];
     const canDeploy=item.actual_status==="running"&&isKvm&&ssh.length>0&&!!item.public_ipaddr;
     if(canDeploy){
-      const deploy=document.createElement("button");deploy.textContent="Deploy Windows on this instance";
+      const deploy=document.createElement("button");deploy.textContent=`Install ${osNames[selectedOs()]} on this instance`;
       deploy.onclick=()=>{
         selectedExisting=item.id;selected=null;$("confirmation").value=`DEPLOY ${item.id}`;
-        $("confirmLabel").textContent=`Type DEPLOY ${item.id} to erase this VM's system disk and install Windows`;
-        $("actionHeading").textContent="03 · Review existing rental";
-        $("actionDescription").textContent=`No new Vast rental will be created. Before Windows setup, the wizard checks the Linux CPU topology and Tailscale UDP readiness. It then pins the first SSH host key automatically and erases the system disk on instance ${item.id}. Existing data on that disk will be lost.`;
-        $("rent").textContent="Deploy Windows on existing instance";
+        updateOsUi();
+        deploy.textContent=`Install ${osNames[selectedOs()]} on this instance`;
         $("search").hidden=true;$("options").hidden=false;$("progress").hidden=true;scrollTo(0,0);
       };
       actions.append(deploy);
@@ -204,10 +267,7 @@ function render(){
     button.onclick = () => {
       selected = o.id; selectedExisting=undefined;
       $("confirmation").value = "";
-      $("confirmLabel").textContent = `Type RENT ${selected} to confirm`;
-      $("actionHeading").textContent="03 · Review and rent";
-      $("actionDescription").textContent="Starts a paid rental. Before changing the disk, the wizard checks Linux CPU topology and Tailscale UDP readiness, then pins the first SSH host key automatically. Windows Setup erases the new guest's Linux disk. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.";
-      $("rent").textContent="Rent and set up Windows";
+      updateOsUi();
       $("search").hidden = true; $("options").hidden = false;
       $("summary").textContent = `Offer ${o.id} · Machine ${o.machine_id} · Host ${o.host_id} · ${o.geolocation} · ${o.gpu_name} · ${o.cpu_name} · ${o.cpu_cores_effective} advertised vCPU · ${$("disk").value} GB · ${usd(o.dph_total)}/h total · UDP 41641 mapping requested`;
       scrollTo(0,0);
@@ -308,7 +368,8 @@ $("next").onclick = () => { currentPage++; render(); };
 window.addEventListener("resize", () => { if (!$("results").hidden) render(); });
 $("back").onclick = () => { $("search").hidden=false; $("options").hidden=true; };
 $("rent").onclick = async () => {
-  const data = {id:selectedExisting??selected, revision, comment:$("comment").value};
+  const data = {id:selectedExisting??selected, revision, comment:$("comment").value, os_target:selectedOs()};
+  data.network_mode=selectedNetwork();
   for(const id of ["share","user","password","path","confirmation"]) data[id] = $(id).value;
   for(const id of ["smb","vhdx","pair"]) data[id] = $(id).checked;
   $("rent").disabled = $("back").disabled = true;
@@ -319,6 +380,23 @@ $("rent").onclick = async () => {
     await poll();
   } finally { $("rent").disabled = $("back").disabled = false; }
 };
+function tailscaleLoginUrl(value){
+  return /^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]+$/.test(value) ? value : null;
+}
+
+function renderDeploymentEvent(event){
+  const item=document.createElement("li");
+  const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
+  item.textContent=`${time} · ${event.message}`;
+  const url=tailscaleLoginUrl(event.link);
+  if(url){
+    const link=document.createElement("a");
+    link.href=url;link.target="_blank";link.rel="noopener noreferrer";link.textContent="Sign in to Tailscale";
+    item.append(" · ",link);
+  }
+  return item;
+}
+
 async function poll(){
   $("search").hidden = $("options").hidden = true;
   $("progress").hidden = false;
@@ -336,15 +414,19 @@ async function poll(){
   $("message").textContent = s.message;
   $("stepSince").textContent = s.since ? "This step started: " + new Date(s.since).toLocaleString() : "";
   const steps=$("events");
-  steps.replaceChildren();
-  for(const event of s.events||[]){
-    const item=document.createElement("li");
-    const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
-    item.textContent=`${time} · ${event.message}`;
-    steps.append(item);
-  }
-  $("login").hidden = !s.link;
-  if(s.link) $("login").href = s.link;
+  steps.replaceChildren(...(s.events||[]).map(renderDeploymentEvent));
+  const url=tailscaleLoginUrl(s.link);
+  $("login").hidden = !url;
+  if(url) $("login").href = url; else $("login").removeAttribute("href");
+  const checkTailscale=$("checkTailscale");
+  checkTailscale.hidden=!(s.stage==="done"&&s.ubuntu_tailscale&&s.instance);
+  checkTailscale.dataset.instance=s.instance??"";
+  const pairMoonlight=$("pairMoonlight");
+  pairMoonlight.hidden=!(s.stage==="done"&&s.ubuntu_setup&&s.instance);
+  pairMoonlight.dataset.instance=s.instance??"";
+  const rebootWindows=$("rebootWindows");
+  rebootWindows.hidden=!(s.windows_reboot&&s.instance&&["error","done"].includes(s.stage));
+  rebootWindows.dataset.instance=s.instance??"";
   $("restartSearch").hidden = !["error","destroyed","done"].includes(s.stage);
   const cleanup = $("cleanup");
   cleanup.hidden = s.stage !== "error" || !s.instance;
@@ -354,6 +436,34 @@ async function poll(){
   }
   if(s.stage === "working") setTimeout(poll, 2500);
 }
+const rebootWindowsButton=$("rebootWindows");
+rebootWindowsButton.onclick=async()=>{
+  const instance=rebootWindowsButton.dataset.instance;
+  if(!instance||!confirm(`Restart Vast instance ${instance}? Active connections will close.`))return;
+  rebootWindowsButton.disabled=true;
+  try{
+    await api("windows-reboot",{id:instance,confirmation:`REBOOT ${instance}`});
+    await poll();
+  }finally{rebootWindowsButton.disabled=false;}
+};
+$("checkTailscale").onclick=async()=>{
+  const button=$("checkTailscale");
+  button.disabled=true;
+  try{
+    await api("ubuntu-tailscale",{id:button.dataset.instance});
+    historyList((await api("init")).history);
+    await poll();
+  }finally{button.disabled=false;}
+};
+$("pairMoonlight").onclick=async()=>{
+  const button=$("pairMoonlight");
+  button.disabled=true;
+  try{
+    await api("ubuntu-pair",{id:button.dataset.instance});
+    historyList((await api("init")).history);
+    await poll();
+  }finally{button.disabled=false;}
+};
 $("restartSearch").onclick=()=>{$("progress").hidden=true;$("options").hidden=true;$("search").hidden=false;};
 $("deleteInstance").onclick = async () => {
   const instance = $("deletePhrase").textContent.slice("DELETE ".length);
@@ -368,7 +478,8 @@ $("deleteInstance").onclick = async () => {
   } finally { $("deleteInstance").disabled = false; }
 };
 async function defaults(){
-  await api("preferences", {timezone:$("timezone").value, keyboard:$("keyboard").value});
+  await api("preferences", {timezone:$("timezone").value, keyboard:$("keyboard").value,
+    os_target:selectedOs(),network_mode:selectedNetwork()});
   $("saved").textContent="Saved locally";
 }
 $("defaults").onclick=defaults;
@@ -395,12 +506,7 @@ function historyList(list){
       const runTitle=document.createElement("p");runTitle.className="step-since";
       runTitle.textContent=`Deployment run ${run.run??"?"} · ${run.status||"unknown"} · ${run.started?new Date(run.started).toLocaleString():"time unknown"}`;
       const steps=document.createElement("ol");steps.className="events";
-      for(const event of run.events||[]){
-        const item=document.createElement("li");
-        const time=event.time ? (event.approximate ? "≈" : "") + new Date(event.time).toLocaleString() : "Time unknown";
-        item.textContent=`${time} · ${event.message}`;
-        steps.append(item);
-      }
+      steps.append(...(run.events||[]).map(renderDeploymentEvent));
       box.append(runTitle,steps);
     }
     const note=document.createElement("textarea");

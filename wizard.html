@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Windows on Vast · Setup</title>
+<title>Gaming on Vast · Setup</title>
 <style>
 :root{color-scheme:dark;--bg:#10171e;--panel:#182531;--line:#354450;--muted:#bbcad5;--mint:#79ebca}
 *{box-sizing:border-box}
@@ -26,6 +26,9 @@ button:hover{filter:brightness(.9)}button:disabled{opacity:.5}.alt{background:#2
 .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .offer{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
 .instance-actions{display:flex;align-items:end;gap:8px;flex-wrap:wrap;margin-top:8px}.instance-actions input{max-width:210px;margin:0}.instance-actions button{margin:0}
+.ssh-command{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.ssh-command input{flex:1 1 17rem;min-width:0;margin:0;font:13px ui-monospace,monospace}
+.ssh-command button{margin:0}
 .offer-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 .offer-head button{margin:0}.badge{color:var(--mint);font-size:12px}.ids{font-size:12px;color:var(--muted)}
 .specs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 12px;font-size:12px}
@@ -46,7 +49,7 @@ fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
 </head>
 <body>
 <main>
-<header>WINDOWS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
+<header>GAMING OS ON VAST &nbsp; / &nbsp; LOCAL SETUP</header>
 <h1>Set up a gaming PC</h1>
 <p id="error" role="alert"></p>
 <details id="history"><summary>Deployment history · <span id="total"></span></summary><div id="entries"></div></details>
@@ -72,18 +75,26 @@ fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
 </section>
 <section id="options" hidden>
 <h2>02 &nbsp; Personalize your PC</h2><button class="alt" id="back">Change machine</button><p id="summary"></p>
+<label>Operating system<select id="osTarget"><option value="windows11">Windows 11</option><option value="windows-server-2025">Windows Server 2025 (Desktop Experience)</option><option value="ubuntu-26.10">Ubuntu 26.10</option></select></label>
+<p id="osSummary" class="step-since"></p>
+<label id="networkModeLabel" hidden>Ubuntu remote-access network<select id="networkMode"><option value="tailscale">Tailscale</option><option value="fritz-wireguard">FRITZ!Box WireGuard</option></select></label><p id="networkModeNote" class="step-since" hidden></p>
 <div class="grid"><label>Time zone<select id="timezone"></select></label><label>Keyboard layout<select id="keyboard"></select></label></div>
 <button class="alt" id="defaults">Save regional defaults</button> <small id="saved"></small>
 <label>Private rental comment (optional)<textarea id="comment" maxlength="2000"></textarea></label>
-<label><input type="checkbox" id="smb"> Install an SMB desktop shortcut (H:)</label>
+<label><input type="checkbox" id="smb"> <span id="smbText">Install an SMB desktop shortcut (H:)</span></label>
 <fieldset id="storage" disabled><label>Network share<input id="share" placeholder="\\server\share"></label><div class="grid"><label>Username<input id="user"></label><label>Password<input type="password" id="password" autocomplete="new-password"></label></div>
-<label><input type="checkbox" id="vhdx"> Also mount one NTFS VHDX read/write as S:</label><label>VHDX path<input id="path" placeholder="H:\Games.vhdx"></label>
+<label><input type="checkbox" id="vhdx"> <span id="vhdxText">Also mount one NTFS VHDX read/write as S:</span></label><label>VHDX path<input id="path" placeholder="H:\Games.vhdx"></label>
 <small>Open the shortcut on Windows to connect. Never mount the same image on two PCs at once.</small></fieldset>
-<label><input type="checkbox" id="pair" checked> Pair Moonlight on this computer after Tailscale sign-in</label>
+<label id="pairLabel"><input type="checkbox" id="pair" checked> Pair Moonlight on this computer when the network is ready</label>
 <h2 id="actionHeading">03 &nbsp; Review and rent</h2><p id="actionDescription">Starts a paid rental. Before changing the disk, the wizard checks Linux CPU topology and Tailscale UDP readiness, then pins the first SSH host key automatically. Windows Setup erases the new guest's Linux disk. Keep this program running. Stop or destroy the instance in Vast to manage charges. Storage can still accrue while stopped.</p>
 <label id="confirmLabel"></label><input id="confirmation" autocomplete="off"><button id="rent">Rent and set up Windows</button>
 </section>
-<section id="progress" hidden><h2>Deployment</h2><p id="message"></p><p id="stepSince" class="step-since"></p><p id="statusUpdated" class="step-since" aria-live="polite">Waiting for the first status response from the Wizard server…</p><ol id="events" class="events"></ol><a id="login" target="_blank" rel="noreferrer" hidden>Sign in to Tailscale</a><div id="cleanup" hidden><p>Deleting permanently destroys this instance and its disk. This cannot be undone.</p><label>Type <strong id="deletePhrase"></strong> to confirm<input id="deleteConfirm" autocomplete="off"></label><button id="deleteInstance">Permanently delete instance</button></div><button id="restartSearch" class="alt" hidden>Return to setup and offer search</button></section>
+<section id="progress" hidden>
+<h2>Deployment</h2><p id="message"></p><p id="stepSince" class="step-since"></p><p id="statusUpdated" class="step-since" aria-live="polite">Waiting for the first status response from the Wizard server…</p><ol id="events" class="events"></ol>
+<a id="login" target="_blank" rel="noopener noreferrer" hidden>Sign in to Tailscale</a><button type="button" class="alt" id="checkTailscale" hidden>Check Tailscale sign-in</button><button type="button" class="alt" id="pairMoonlight" hidden>Pair Moonlight</button>
+<button type="button" class="alt" id="rebootWindows" hidden>Restart Windows instance through Vast</button>
+<div id="cleanup" hidden><p>Deleting permanently destroys this instance and its disk. This cannot be undone.</p><label>Type <strong id="deletePhrase"></strong> to confirm<input id="deleteConfirm" autocomplete="off"></label><button id="deleteInstance">Permanently delete instance</button></div><button id="restartSearch" class="alt" hidden>Return to setup and offer search</button>
+</section>
 </main>
 <script src="/wizard.js"></script>
 </body>

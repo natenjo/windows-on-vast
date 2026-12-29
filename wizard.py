@@ -1,17 +1,20 @@
 """Local-only Windows gaming wizard. Start with python wizard.py."""
 import base64
-from datetime import datetime
+import configparser
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import subprocess as sp
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import webbrowser
 
 from flask import Flask, abort, request, Response
@@ -34,6 +37,125 @@ active_instance = None
 active_started = None
 active_run = 1
 root = "http://127.0.0.1:8765"
+TAILSCALE_LOGIN_URL = re.compile(r"https://login\.tailscale\.com/a/[A-Za-z0-9_-]+")
+WIREGUARD_ALLOWED_KEYS = {
+    "interface": {"privatekey", "address", "dns", "mtu"},
+    "peer": {"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"},
+}
+
+
+def ubuntu_network_mode(data=None):
+    mode = (data or {}).get("network_mode") or g.cfg.get("ubuntu_network_mode", "tailscale")
+    if mode not in ("tailscale", "fritz-wireguard"):
+        raise ValueError("Choose Tailscale or FRITZ!Box WireGuard for Ubuntu.")
+    return mode
+
+
+def network_mode_for(os_target, data=None):
+    if os_target in ("windows11", "windows-server-2025"):
+        return "tailscale"
+    if os_target != "ubuntu-26.10":
+        raise ValueError("Choose Windows 11, Windows Server 2025, or Ubuntu 26.10 before deployment.")
+    mode = ubuntu_network_mode(data)
+    if mode == "fritz-wireguard":
+        normalized_wireguard_profile()
+    return mode
+
+
+def wireguard_profile_path():
+    configured = g.cfg.get("wireguard_profile", "private/fritz-wireguard.conf")
+    path = (g.ROOT / configured).resolve()
+    private = g.PRIVATE.resolve()
+    if not path.is_relative_to(private):
+        raise ValueError("The WireGuard profile must be stored inside private/.")
+    return path
+
+
+def normalized_wireguard_profile():
+    """Return a validated split-tunnel FRITZ!Box profile and its guest IPv4 address."""
+    path = wireguard_profile_path()
+    if not path.is_file():
+        raise ValueError("WireGuard was selected, but the FRITZ!Box profile is missing from private/.")
+    parser = configparser.ConfigParser(interpolation=None, strict=True)
+    parser.optionxform = str.lower
+    try:
+        parser.read_string(path.read_text(encoding="utf-8-sig"))
+    except (OSError, configparser.Error) as exc:
+        raise ValueError("The saved FRITZ!Box WireGuard profile could not be read.") from exc
+    if set(section.lower() for section in parser.sections()) != {"interface", "peer"}:
+        raise ValueError("The FRITZ!Box WireGuard profile must contain one Interface and one Peer.")
+    interface = {key.lower(): value.strip() for key, value in parser.items("Interface")}
+    peer = {key.lower(): value.strip() for key, value in parser.items("Peer")}
+    if set(interface) - WIREGUARD_ALLOWED_KEYS["interface"] or set(peer) - WIREGUARD_ALLOWED_KEYS["peer"]:
+        raise ValueError("The WireGuard profile has unsupported command hooks or options; review the export before using it.")
+
+    def key_ok(value):
+        try:
+            return len(base64.b64decode(value, validate=True)) == 32
+        except (ValueError, TypeError):
+            return False
+
+    private_key = interface.get("privatekey", "")
+    public_key = peer.get("publickey", "")
+    preshared_key = peer.get("presharedkey", "")
+    if not key_ok(private_key) or not key_ok(public_key) or (preshared_key and not key_ok(preshared_key)):
+        raise ValueError("The WireGuard profile has a missing or invalid key.")
+    addresses = []
+    for raw in interface.get("address", "").split(","):
+        try:
+            candidate = ipaddress.ip_interface(raw.strip())
+        except ValueError:
+            continue
+        if candidate.version == 4 and candidate.ip.is_private:
+            addresses.append(candidate)
+    if len(addresses) != 1:
+        raise ValueError("The WireGuard profile needs exactly one private IPv4 interface address.")
+    guest_address = addresses[0].ip
+
+    routes = []
+    for raw in peer.get("allowedips", "").split(","):
+        try:
+            route = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError:
+            continue
+        # A FRITZ!Box export often requests a full tunnel. Keep only private IPv4
+        # destinations so guest internet and its Vast SSH path remain untouched.
+        if route.version == 4 and route.is_private and route.prefixlen > 0:
+            routes.append(route)
+    if not routes:
+        if addresses[0].network.prefixlen == 32:
+            raise ValueError("The WireGuard profile has no private LAN route to use for split tunneling.")
+        routes = [addresses[0].network]
+    endpoint = peer.get("endpoint", "")
+    if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[1-9][0-9]{0,4}", endpoint):
+        raise ValueError("The FRITZ!Box WireGuard endpoint is missing or invalid.")
+    endpoint_port = int(endpoint.rsplit(":", 1)[1])
+    if endpoint_port > 65535:
+        raise ValueError("The FRITZ!Box WireGuard endpoint port is invalid.")
+    keepalive = peer.get("persistentkeepalive", "25")
+    if not keepalive.isdecimal() or int(keepalive) > 3600:
+        raise ValueError("The WireGuard keepalive value is invalid.")
+
+    lines = ["[Interface]", f"PrivateKey = {private_key}", f"Address = {guest_address}/32", "", "[Peer]",
+             f"PublicKey = {public_key}"]
+    if preshared_key:
+        lines.append(f"PresharedKey = {preshared_key}")
+    lines.extend((f"AllowedIPs = {','.join(sorted({str(route) for route in routes}))}",
+                  f"Endpoint = {endpoint}", f"PersistentKeepalive = {keepalive}", ""))
+    return "\n".join(lines), str(guest_address), tuple(sorted({str(route) for route in routes}))
+
+LINUX_TIMEZONES = {
+    "Berlin": "Europe/Berlin", "London": "Europe/London", "Paris": "Europe/Paris",
+    "Warsaw": "Europe/Warsaw", "Helsinki": "Europe/Helsinki", "UTC": "Etc/UTC",
+    "New York": "America/New_York", "Chicago": "America/Chicago",
+    "Denver": "America/Denver", "Los Angeles": "America/Los_Angeles",
+    "Tokyo": "Asia/Tokyo", "Singapore": "Asia/Singapore", "Sydney": "Australia/Sydney",
+}
+LINUX_KEYBOARDS = {
+    "German (Germany)": "de", "German (Switzerland)": "ch", "English (US)": "us",
+    "English (UK)": "gb", "French (France)": "fr", "Spanish (Spain)": "es",
+    "Italian": "it", "Polish": "pl", "Swedish": "se",
+}
 
 
 def read(path):
@@ -57,16 +179,49 @@ def init():
         record = next((entry for entry in pref.records() if entry.get("instance") == instance), None)
         if record and job.get("host_id") is None:
             job["host_id"] = (record.get("hardware") or {}).get("host_id")
-        if record and record.get("status") == "error":
+        if record and job.get("windows_reboot_requested_at"):
+            active_instance = int(instance)
+            active_started = record.get("run_started") or record.get("started") or pref.now()
+            active_run = int(record.get("run_number", 1))
+            state = {"stage": "working", "message": "Resuming Windows reboot checks.", "since": pref.now(),
+                     "events": record.get("events", []), "instance": instance}
+            threading.Thread(target=monitor_windows_reboot, args=(job,), daemon=True).start()
+        elif record and record.get("status") == "error":
             events = record.get("events", [])
             last = events[-1] if events else {}
             state = {"stage": "error", "message": last.get("message", f"Deployment {instance} failed."),
-                     "since": last.get("time"), "events": events, "instance": instance}
+                     "since": last.get("time"), "events": events, "instance": instance,
+                     "windows_reboot": bool(job.get("windows_reboot_available"))}
+        elif record and record.get("status") == "ready" and job.get("windows_configured"):
+            events = record.get("events", [])
+            last = events[-1] if events else {}
+            state = {"stage": "done", "message": last.get("message", "Windows is ready."),
+                     "since": last.get("time"), "events": events, "instance": instance, "windows_reboot": True}
+        elif record and record.get("status") == "booked" and job.get("windows_ssh"):
+            active_instance = int(instance)
+            active_started = record.get("run_started") or record.get("started") or pref.now()
+            active_run = int(record.get("run_number", 1))
+            state = {"stage": "working", "message": "Resuming Windows guest checks.", "since": pref.now(),
+                     "events": record.get("events", []), "instance": instance}
+            threading.Thread(target=finish_windows_install, args=(job,), daemon=True).start()
         elif record and record.get("status") == "destroyed":
             events = record.get("events", [])
             last = events[-1] if events else {}
             state = {"stage": "destroyed", "message": last.get("message", f"Instance {instance} was destroyed."),
                      "since": last.get("time"), "events": events, "instance": instance}
+        elif (record and job.get("os_target") == "ubuntu-26.10" and record.get("ubuntu_setup") and
+              record.get("status") in ("awaiting_tailscale", "ready")):
+            active_instance = int(instance)
+            active_started = record.get("run_started") or record["started"]
+            active_run = int(record.get("run_number", 1))
+            events = record.get("events", [])
+            last = events[-1] if events else {}
+            state = {"stage": "done", "message": last.get("message", "The Ubuntu desktop is ready."),
+                     "since": last.get("time"), "events": events, "instance": instance,
+                     "link": last.get("link"),
+                     "ubuntu_network_mode": record.get("network_mode", job.get("network_mode", "tailscale")),
+                     "ubuntu_tailscale": record.get("network_mode", job.get("network_mode", "tailscale")) == "tailscale",
+                     "ubuntu_setup": record.get("ubuntu_setup")}
         elif record and record.get("status") == "booked" and job.get("existing"):
             if job.get("vcpus") is None:
                 job["vcpus"] = (record.get("hardware") or {}).get("cpu_cores_effective")
@@ -190,12 +345,38 @@ def list_instances():
             raise ValueError("Vast returned too many instance pages; refresh and try again.")
 
 
-def instance_summary(item):
+def direct_ssh_endpoint(item):
+    """Return a validated public IP and mapped port for guest TCP 22."""
+    try:
+        ip = ipaddress.ip_address(item["public_ipaddr"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if getattr(ip, "scope_id", None):
+        return None
+    for mapping in (item.get("ports") or {}).get("22/tcp") or []:
+        try:
+            port = int(mapping["HostPort"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            return str(ip), port
+    return None
+
+
+def instance_summary(item, record=None):
     keys = ("id", "actual_status", "machine_id", "host_id", "gpu_name", "gpu_ram", "cpu_name",
             "cpu_cores", "cpu_cores_effective", "cpu_ram", "disk_space", "dph_base",
             "storage_cost", "storage_total_cost", "inet_down_cost", "inet_up_cost", "dph_total",
             "inet_down", "inet_up", "public_ipaddr", "ports", "label", "image_uuid", "geolocation")
-    return {key: item.get(key) for key in keys}
+    summary = {key: item.get(key) for key in keys}
+    endpoint = direct_ssh_endpoint(item)
+    if item.get("actual_status") == "running" and endpoint:
+        host, port = endpoint
+        record = record or {}
+        windows = record.get("windows") and record.get("os_target") != "ubuntu-26.10"
+        user = "vast" if windows else "root"
+        summary["ssh_command"] = f"ssh -p {port} {user}@{host}"
+    return summary
 
 
 def ssh_tool(name):
@@ -265,6 +446,8 @@ def progress(message, stage="working", **extra):
     global state
     timestamp = pref.now()
     event = {"time": timestamp, "stage": stage, "message": message}
+    if TAILSCALE_LOGIN_URL.fullmatch(extra.get("link") or ""):
+        event["link"] = extra["link"]
     events = [*state.get("events", []), event]
     state = dict(stage=stage, message=message, since=timestamp, events=events,
                  instance=active_instance, **extra)
@@ -287,6 +470,8 @@ def append_deployment_log(instance, started, event, run=1):
     minutes, seconds = divmod(remainder, 60)
     elapsed = f"+{hours:02}:{minutes:02}:{seconds:02}"
     message = str(event["message"]).replace("\r", " ").replace("\n", " | ")
+    if TAILSCALE_LOGIN_URL.fullmatch(event.get("link") or ""):
+        message += " | Tailscale sign-in: " + event["link"]
     timestamp = ("≈ " if event.get("approximate") else "") + event["time"]
     with path.open("a", encoding="utf-8", newline="\n") as log:
         log.write(f"{timestamp} | {elapsed} | {event['stage'].upper()} | {message}\n")
@@ -296,7 +481,7 @@ def start_deployment_log(instance, started, hardware, run=1):
     path = deployment_log_path(instance, run)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as log:
-        log.write(f"Windows on Vast deployment {instance} · run {run}\n")
+        log.write(f"Gaming OS on Vast deployment {instance} · run {run}\n")
         log.write(f"Started (UTC): {started}\n")
         source = hardware.get("id") or f"existing instance {instance}"
         log.write(f"Offer/source: {source} · Machine: {hardware.get('machine_id')} · Host: {hardware.get('host_id')}\n\n")
@@ -317,7 +502,9 @@ def begin_existing_run(instance, hardware, data):
     pref.update(instance, runs=runs, run_number=active_run, run_started=active_started,
                 events=[], finished=None, status="booked", hardware=hardware,
                 disk=hardware.get("disk_space"), comment=data.get("comment", "")[:2000],
-                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
+                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"],
+                os_target=data.get("os_target", g.cfg.get("deployment_os", "windows11")),
+                network_mode=network_mode_for(data.get("os_target", g.cfg.get("deployment_os", "windows11")), data))
     state = {"stage": "idle", "message": "", "since": None, "events": [], "instance": instance}
     start_deployment_log(instance, active_started, hardware, active_run)
     progress(f"Starting Windows deployment run {active_run} on existing instance {instance}.")
@@ -586,7 +773,7 @@ def wait_for(probe, minutes):
     raise TimeoutError("Timed out. Check the rental and its logs before retrying.")
 
 
-def find_guest(job):
+def find_guest(job, *, previous_boot_key=None, report=None, verify=None):
     item = vast("GET", f"instances/{job['id']}/")["instances"]
     if int(item["machine_id"]) != job["machine"]:
         raise ValueError("Unexpected machine ID.")
@@ -595,7 +782,8 @@ def find_guest(job):
     if item["actual_status"] != "running" or not ports:
         # A newly rented contract can occasionally be returned stopped despite
         # requesting a running initial state. Start it once, then keep polling.
-        if (not job.get("existing") and item.get("intended_status") == "stopped" and
+        if (previous_boot_key is None and not job.get("existing") and
+                item.get("intended_status") == "stopped" and
                 not job.get("start_requested")):
             result = vast("PUT", f"instances/{job['id']}/", json={"state": "running"})
             if not result.get("success"):
@@ -603,13 +791,21 @@ def find_guest(job):
             job["start_requested"] = True
             write(job_path, job)
             progress("Vast returned the new rental stopped; requested its start and am waiting for SSH.")
+        if report:
+            report(f"Vast state: {item['actual_status']}; "
+                   f"SSH port mapping: {'available' if ports else 'unavailable'}.")
         return
     udp = all_ports.get("41641/udp") or []
     udp_host_port = int(udp[0]["HostPort"]) if udp else None
     host = str(ipaddress.IPv4Address(item["public_ipaddr"]))
     port = int(ports[0]["HostPort"])
-    path = g.PRIVATE / f"linux-{job['id']}.hosts"
-    fingerprint = capture_host_key(host, port, path)
+    phase = str(job.get("ssh_pin_phase") or "linux")
+    path = (g.PRIVATE / f"linux-{job['id']}.hosts" if phase == "linux" else
+            g.PRIVATE / f"{phase}-{job['id']}.hosts")
+    if report:
+        report(f"Vast is running with SSH port {port}; waiting for an SSH host key.")
+    fingerprint = capture_host_key(host, port, path, previous_boot_key=previous_boot_key,
+                                   report=report, verify=verify)
     if not fingerprint:
         return
     return host, port, path, fingerprint, udp_host_port
@@ -662,7 +858,7 @@ def auto_destroy_unsuitable_cpu_instance(job, topology):
     active_instance = None
 
 
-def capture_host_key(host, port, path):
+def capture_host_key(host, port, path, *, previous_boot_key=None, report=None, verify=None):
     """Trust and pin the first guest SSH key; reject changes to an existing pin."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".new")
@@ -692,7 +888,8 @@ def capture_host_key(host, port, path):
         # Disable all authentication; this only records the host key and cannot log in.
         result = sp.run([
             ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=6",
-            "-oUserKnownHostsFile=" + temporary.as_posix(), "-oGlobalKnownHostsFile=NUL",
+            "-oUserKnownHostsFile=" + temporary.as_posix(),
+            "-oGlobalKnownHostsFile=" + os.devnull, "-oHostKeyAlgorithms=ssh-ed25519",
             "-oStrictHostKeyChecking=accept-new", "-oPreferredAuthentications=none",
             "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
             "-oKbdInteractiveAuthentication=no", "-oKexAlgorithms=curve25519-sha256",
@@ -704,6 +901,8 @@ def capture_host_key(host, port, path):
         if not temporary.exists() or not temporary.stat().st_size:
             if "no matching key exchange method" in diagnostic.lower():
                 raise ValueError("No compatible SSH key-exchange method was negotiated.")
+            if report:
+                report(f"SSH port {port}: {ssh_probe_status(diagnostic)}")
             return
     keys = sp.run([ssh_tool("ssh-keygen"), "-lf", str(temporary)], capture_output=True, text=True, timeout=10)
     if keys.returncode:
@@ -715,14 +914,29 @@ def capture_host_key(host, port, path):
     if previous_fingerprint and fingerprint != previous_fingerprint:
         temporary.unlink(missing_ok=True)
         raise ValueError("The Linux SSH host key changed from its saved pin; refusing the connection.")
+    if previous_boot_key and fingerprint == previous_boot_key:
+        temporary.unlink(missing_ok=True)
+        if report:
+            report(f"SSH port {port} still offers the previous boot's host key.")
+        return
+    if verify:
+        verified = False
+        try:
+            verified = verify(host, port, temporary)
+        finally:
+            if not verified:
+                temporary.unlink(missing_ok=True)
+        if not verified:
+            return
     temporary.replace(path)
     return fingerprint
 
 
-def linux_command(host, port, known_hosts, script, timeout=60, check=True):
+def linux_command(host, port, known_hosts, script, timeout=60, check=True, shell="bash -s"):
     remote = [ssh_tool("ssh"), "-oBatchMode=yes", "-oConnectTimeout=12",
               "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + known_hosts.as_posix(),
-              "-p", str(port), "root@" + host, "bash -s"]
+              "-oGlobalKnownHostsFile=" + os.devnull,
+              "-p", str(port), "root@" + host, shell]
     # Sending text through a Windows text-mode pipe translates LF to CRLF.
     # bash then passes the trailing CR as part of the last command argument.
     result = sp.run(remote, input=script.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"),
@@ -834,12 +1048,113 @@ timeout 45s tailscale netcheck
                 "details": f"{type(exc).__name__}: {str(exc)[:500]}"}
 
 
-def windows_ready():
-    raw = g.guest(r"Get-Content 'C:\ProgramData\VastWindows\state.json' -Raw")
-    status = json.loads(raw)
-    if status.get("error"):
-        raise ValueError("Windows setup reported an error. Check setup.log.")
-    return status["complete"]
+WINDOWS_BOOT_PROBE = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$statePath = 'C:\ProgramData\VastWindows\state.json'
+$setup = if (Test-Path $statePath) { Get-Content $statePath -Raw | ConvertFrom-Json }
+$policy = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' `
+    -Name DisableCAD -ErrorAction SilentlyContinue
+$services = @{}
+foreach ($name in 'sshd','Tailscale','SunshineService') {
+    $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+    $services[$name] = if ($service) { $service.Status.ToString() } else { 'Missing' }
+}
+$ts = 'C:\Program Files\Tailscale\tailscale.exe'
+$tailState = if ($services['Tailscale'] -eq 'Running' -and (Test-Path $ts)) {
+    (& $ts status --json 2>$null | ConvertFrom-Json).BackendState
+}
+$bootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+$sunshineListening = [bool](Get-NetTCPConnection -LocalPort 47990 -State Listen -ErrorAction SilentlyContinue)
+@{bootTime=$bootTime; setup=$setup; services=$services; tailState=$tailState;
+  sunshineListening=$sunshineListening; disableCad=$policy} | ConvertTo-Json -Compress -Depth 6
+"""
+
+
+class WindowsBootTimeout(TimeoutError):
+    pass
+
+
+def windows_connection(job, item):
+    saved = job["windows_ssh"]
+    endpoint = direct_ssh_endpoint(item)
+    if not endpoint:
+        return None
+    host, port = endpoint
+    known_hosts = (g.ROOT / saved["known_hosts"]).resolve()
+    if not known_hosts.is_file():
+        raise ValueError("The Windows SSH host key file is missing.")
+    # Keep using the staged Windows key even if Vast changes the public address.
+    alias = saved["host"] if saved["port"] == 22 else f"[{saved['host']}]:{saved['port']}"
+    return [ssh_tool("ssh"), "-o", f"UserKnownHostsFile={known_hosts.as_posix()}",
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+            "-o", f"HostKeyAlias={alias}", "-p", str(port), f"vast@{host}"]
+
+
+def probe_windows_boot(command):
+    encoded = base64.b64encode(WINDOWS_BOOT_PROBE.encode("utf-16le")).decode("ascii")
+    result = sp.run(command + ["powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand " + encoded],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=25)
+    if result.returncode:
+        return None, ssh_probe_status(result.stderr) if result.returncode == 255 else "Windows health check failed."
+    try:
+        health = json.loads(result.stdout)
+        datetime.fromisoformat(health["bootTime"])
+    except (ValueError, KeyError, TypeError):
+        return None, "Windows SSH responded, but returned no valid boot timestamp."
+    return health, "Windows SSH authenticated."
+
+
+def wait_for_windows_boot(job, minutes, *, previous_boot=None, requested_at=None, require_tailnet=False):
+    """Check the Vast process and the authenticated Windows guest independently."""
+    deadline = time.monotonic() + minutes * 60
+    last_message = None
+    last_reported = 0
+    while time.monotonic() < deadline:
+        provider, details = "unavailable", "Waiting for the mapped SSH endpoint."
+        try:
+            item = vast("GET", f"instances/{job['id']}/")["instances"]
+        except (requests.RequestException, ValueError, KeyError):
+            item = None
+        if item:
+            raw_status = item.get("actual_status") or "unknown"
+            provider = raw_status if re.fullmatch(r"[a-z_-]{1,30}", str(raw_status)) else "unknown"
+            if provider in ("running", "created", "rebooting", "loading") and (command := windows_connection(job, item)):
+                try:
+                    health, details = probe_windows_boot(command)
+                except sp.TimeoutExpired:
+                    health, details = None, "Windows health check timed out."
+                if health:
+                    setup = health.get("setup") or {}
+                    services = health["services"]
+                    boot = datetime.fromisoformat(health["bootTime"])
+                    if setup.get("error"):
+                        raise RuntimeError("Windows setup reported an error. Check C:\\ProgramData\\VastWindows\\setup.log.")
+                    pending = setup.get("rebootFrom") == health["bootTime"]
+                    newer_than_observed = previous_boot is None or boot > datetime.fromisoformat(previous_boot)
+                    recent_enough = requested_at is None or boot.timestamp() >= requested_at.timestamp() - 15
+                    new_boot = newer_than_observed and recent_enough
+                    tailscale = health.get("tailState") or services["Tailscale"]
+                    sunshine_ready = services["SunshineService"] == "Running" and health["sunshineListening"]
+                    sunshine = "listening" if sunshine_ready else f"service {services['SunshineService']}, Web UI unavailable"
+                    details = (f"SSH authenticated. Windows boot {health['bootTime']}. "
+                               f"Tailscale: {tailscale}. Sunshine: {sunshine}.")
+                    if pending:
+                        details += " Waiting for the Windows NVIDIA reboot."
+                    elif not new_boot:
+                        details += " Waiting for a new Windows boot."
+                    elif not setup.get("complete"):
+                        details += " Windows setup is still running."
+                    elif sunshine_ready and services["Tailscale"] == "Running" and (not require_tailnet or tailscale == "Running"):
+                        progress(f"Vast: {provider}. {details}")
+                        return health, direct_ssh_endpoint(item)
+        message = f"Vast: {provider}. {details}"
+        if message != last_message or time.monotonic() - last_reported >= 90:
+            progress(message)
+            last_message, last_reported = message, time.monotonic()
+        time.sleep(10)
+    diagnostic = save_windows_console(job["id"])
+    raise WindowsBootTimeout(f"Windows did not reach the expected boot and service state. {last_message} {diagnostic}")
 
 
 def set_login(job):
@@ -853,13 +1168,36 @@ def set_login(job):
            input=login["password"] + "\n", text=True, check=True, timeout=40)
 
 
-def configure(job):
-    progress("Waiting for Windows, NVIDIA and Sunshine. This may take 30 minutes.")
-    wait_for(windows_ready, 60)
+def use_windows_endpoint(job, endpoint):
+    host, port = endpoint
+    saved = job["windows_ssh"]
+    path = g.ROOT / saved["known_hosts"]
+    if (host, port) != (saved["host"], saved["port"]):
+        # The alternate address was already authenticated with the staged key.
+        key_type, key = path.read_text(encoding="ascii").split()[1:3]
+        marker = host if port == 22 else f"[{host}]:{port}"
+        path = g.PRIVATE / f"windows-{job['id']}-{host}-{port}.hosts"
+        path.write_text(f"{marker} {key_type} {key}\n", encoding="ascii")
+    g.cfg.update(server=host, port=port, known_hosts=str(path.relative_to(g.ROOT)))
+    g.save()
+
+
+def configure(job, health=None, endpoint=None):
+    if health is None:
+        progress("Waiting for the Windows guest and its startup services.")
+        health, endpoint = wait_for_windows_boot(job, 60)
+    use_windows_endpoint(job, endpoint)
+    job["windows_boot_time"] = health["bootTime"]
+    write(job_path, job)
     set_login(job)
+    if health.get("disableCad") == 1:
+        progress("Windows sign-in policy verified: Ctrl+Alt+Delete is not required.")
+    else:
+        progress("Windows still requires Ctrl+Alt+Delete. Check the effective sign-in policy.")
+    progress("Applying the selected Windows time zone and keyboard layout.")
+    pref.apply()
     cpu = json.loads(g.guest("Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfProcessors,NumberOfLogicalProcessors,TotalPhysicalMemory | ConvertTo-Json -Compress"))
     pref.update(job["id"], windows=cpu)
-    pref.apply()
     progress("Checking the virtual monitor and audio output.")
     g.display()
     g.display(True)
@@ -892,9 +1230,665 @@ def configure(job):
     if job["pair"]:
         progress("Pairing the local Moonlight client with Sunshine.")
         g.pair(auto=True)
+    job["windows_configured"] = True
+    write(job_path, job)
     pref.update(job["id"], status="ready", finished=pref.now())
+    known_hosts = (g.ROOT / g.cfg["known_hosts"]).resolve().as_posix()
+    rdp_command = (f'ssh -o "UserKnownHostsFile={known_hosts}" '
+                   f"-o StrictHostKeyChecking=yes -N -L 13389:127.0.0.1:3389 "
+                   f"-p {g.cfg['port']} vast@{g.cfg['server']}")
     progress(f"Ready at {ip}. Tailscale route: {tail_route or 'not checked'}. Windows login: private/login-{job['id']}.json. "
-             "Use option 5 in gaming.py to stream.", "done")
+             f"RDP tunnel: {rdp_command}; connect to 127.0.0.1:13389. Use option 5 in gaming.py to stream.",
+             "done", windows_reboot=True)
+
+
+def finish_windows_install(job):
+    try:
+        configure(job)
+    except Exception as exc:
+        reboot_available = isinstance(exc, WindowsBootTimeout)
+        if reboot_available:
+            job["windows_reboot_available"] = True
+            write(job_path, job)
+        pref.update(job["id"], status="error", finished=pref.now())
+        detail = error_details(exc)
+        for secret in (g.cfg.get("vast_api_key"), read(storage_path).get("Password")):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = detail.replace("\r", " ").replace("\n", " | ")[:3500]
+        progress(f"{detail} Check instance {job['id']} in Vast. Charges continue.", "error",
+                 windows_reboot=reboot_available)
+
+
+def monitor_windows_reboot(job, *, request_reboot=False):
+    instance = job["id"]
+    try:
+        if request_reboot:
+            current = vast("GET", f"instances/{instance}/")["instances"]
+            if not current or current.get("actual_status") != "running":
+                raise ValueError("Vast must report this instance as running before its reboot can be requested.")
+            if command := windows_connection(job, current):
+                try:
+                    before, _ = probe_windows_boot(command)
+                except sp.TimeoutExpired:
+                    before = None
+                if before:
+                    job["windows_boot_time"] = before["bootTime"]
+            job["windows_reboot_requested_at"] = pref.now()
+            write(job_path, job)
+            try:
+                result = vast("PUT", f"instances/reboot/{instance}")
+                if not result.get("success"):
+                    raise ValueError("Vast declined the reboot request.")
+            except requests.RequestException:
+                progress("Vast did not confirm the reboot request. Checking for a new Windows boot.")
+            else:
+                progress("Vast accepted the reboot request. Waiting for authenticated Windows SSH.")
+        health, endpoint = wait_for_windows_boot(
+            job, 15, previous_boot=job.get("windows_boot_time"),
+            requested_at=datetime.fromisoformat(job["windows_reboot_requested_at"]),
+            require_tailnet=bool(job.get("windows_configured")),
+        )
+        if job.get("windows_configured"):
+            use_windows_endpoint(job, endpoint)
+            job["windows_boot_time"] = health["bootTime"]
+            pref.update(instance, status="ready", finished=pref.now())
+            message = "Windows restarted. SSH authenticated, Tailscale is connected, and Sunshine is listening. Open Desktop in Moonlight to check the stream."
+            if health.get("disableCad") != 1:
+                message += " Windows still requires Ctrl+Alt+Delete."
+            progress(message, "done", windows_reboot=True)
+        else:
+            configure(job, health, endpoint)
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError, requests.RequestException) as exc:
+        pref.update(instance, status="error", finished=pref.now())
+        job["windows_reboot_available"] = True
+        detail = error_details(exc)
+        for secret in (g.cfg.get("vast_api_key"), read(storage_path).get("Password")):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = detail.replace("\r", " ").replace("\n", " | ")[:3500]
+        progress(f"Windows reboot check ended: {detail}", "error", windows_reboot=True)
+    finally:
+        job.pop("windows_reboot_requested_at", None)
+        write(job_path, job)
+
+
+def start_windows_reboot(data):
+    global active_instance, active_started, active_run
+    instance = int(data["id"])
+    job = read(job_path)
+    if (instance != state.get("instance") or instance != job.get("id") or not job.get("windows_ssh") or
+            not state.get("windows_reboot") or state.get("stage") not in ("done", "error") or
+            job.get("windows_reboot_requested_at")):
+        raise ValueError("Restart is available for the Windows deployment shown on this page.")
+    if data.get("confirmation") != f"REBOOT {instance}":
+        raise ValueError("Confirm the Vast reboot for this instance.")
+    record = next((entry for entry in pref.records() if entry.get("instance") == instance), {})
+    active_instance = instance
+    active_started = record.get("run_started") or record.get("started") or pref.now()
+    active_run = int(record.get("run_number", 1))
+    job["windows_reboot_requested_at"] = pref.now()
+    write(job_path, job)
+    progress(f"Requesting one Vast reboot for Windows instance {instance}.")
+    worker = threading.Thread(target=lambda: monitor_windows_reboot(job, request_reboot=True), daemon=True)
+    worker.start()
+    return {"ok": True}
+
+
+def ssh_probe_status(diagnostic):
+    """Describe common SSH failures without copying arbitrary server output."""
+    diagnostic = diagnostic.lower()
+    for phrases, description in (
+        (("banner exchange",), "TCP connected, but the guest did not return an SSH banner."),
+        (("connection closed", "connection reset"), "the connection was closed during the SSH handshake."),
+        (("connection refused",), "the endpoint refused the connection."),
+        (("timed out", "timeout"), "the SSH handshake timed out."),
+        (("permission denied",), "the guest rejected the configured SSH credentials."),
+        (("host key verification failed", "remote host identification has changed"),
+         "the SSH host key could not be verified."),
+    ):
+        if any(phrase in diagnostic for phrase in phrases):
+            return description
+    return "no usable SSH response."
+
+
+def vast_console_log(instance):
+    """Read the console tail using the result URL issued by Vast."""
+    try:
+        log_request = vast("PUT", f"instances/request_logs/{int(instance)}/",
+                           json={"tail": "1000"})
+        url = log_request.get("result_url") if isinstance(log_request, dict) else None
+        if not isinstance(url, str) or urlsplit(url).scheme != "https":
+            return None
+        for attempt in range(3):
+            response = requests.get(url, timeout=5, allow_redirects=False)
+            if response.status_code == 200 and response.text.strip():
+                break
+            if attempt < 2:
+                time.sleep(2)
+        else:
+            return None
+    except (requests.RequestException, ValueError):
+        return None
+    return response.text[-250_000:]
+
+
+def save_windows_console(instance):
+    raw_log = vast_console_log(instance)
+    if not raw_log:
+        return "Vast console log unavailable."
+    log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw_log)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = g.PRIVATE / "logs" / f"windows-console-{instance}-{timestamp}.log"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.write_text(log, encoding="utf-8")
+        saved = f"Vast console saved to {path.relative_to(g.ROOT).as_posix()}."
+    except OSError:
+        saved = "The Vast console could not be saved locally."
+    markers = {"starting Boot": "UEFI started a boot entry", "SAC started and initialized": "Windows serial console initialized",
+               "The computer is shutting down": "Windows reported shutdown", "Kernel panic": "Linux kernel panic"}
+    last = max(markers, key=log.rfind)
+    if log.rfind(last) == -1:
+        return f"No recognized boot checkpoint in the Vast console tail. {saved}"
+    checkpoint = markers[last]
+    if last == "starting Boot" and "Windows Boot Manager" in log[log.rfind(last):].splitlines()[0]:
+        checkpoint = "UEFI started Windows Boot Manager"
+    return f"Last console checkpoint: {checkpoint}. {saved}"
+
+
+def ubuntu_console_checkpoint(instance):
+    """Look up a few recognizable boot messages without storing the raw Vast log."""
+    raw_log = vast_console_log(instance)
+    if not raw_log:
+        return "The Vast console log was unavailable."
+    log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw_log)
+    # Only inspect the latest Alpine boot when the console includes earlier boots.
+    start = log.rfind("Alpine Init")
+    current_boot = log[start:] if start != -1 else log
+    checkpoints = (
+        ("***** HOLD 2 *****", "The Vast console recorded the installer's completion marker."),
+        ("Installing packages to root filesystem: ok.",
+         "The Vast console shows Alpine installed its initial packages."),
+        ("Alpine Init", "The Vast console shows Alpine started."),
+        ('"reinstall (ubuntu 26.10)"', "The Vast console shows the Ubuntu reinstall boot entry was selected."),
+    )
+    if "Kernel panic" in current_boot:
+        return "The Vast console shows a kernel panic."
+    for marker, description in checkpoints:
+        if marker in current_boot:
+            return description
+    return "The Vast console has no recognized Ubuntu installer checkpoint in its latest output."
+
+
+def wait_for_ubuntu_guest(job, previous_boot_key, *, name, probe, ready_marker, minutes):
+    """Wait for authenticated SSH and confirm the boot phase with a guest command."""
+    status = "Waiting for Vast to report the SSH endpoint."
+    last_notice = time.monotonic()
+
+    def report(message):
+        nonlocal status
+        status = message
+
+    def verify(host, port, candidate_key):
+        report(f"SSH port {port} offered a host key; waiting for a verified {name} login.")
+        result = linux_command(host, port, candidate_key, probe,
+                               timeout=18, check=False, shell="sh -s")
+        if result.returncode == 0 and ready_marker in result.stdout.splitlines():
+            return True
+        if "host key verification failed" in result.stderr.lower():
+            raise ValueError(f"The SSH key changed during the {name} check.")
+        if result.returncode == 255:
+            report(f"SSH port {port}: {ssh_probe_status(result.stderr)}")
+        else:
+            report(f"SSH connected on port {port}, but the guest did not report {name}.")
+        return False
+
+    def check_guest():
+        nonlocal last_notice
+        try:
+            endpoint = find_guest(job, previous_boot_key=previous_boot_key, report=report,
+                                  verify=verify)
+            if endpoint:
+                return endpoint
+        except sp.TimeoutExpired:
+            report(f"{status} The last SSH check timed out.")
+        except (requests.ConnectionError, requests.Timeout):
+            report("The latest Vast status request timed out or failed to connect.")
+        if time.monotonic() - last_notice >= 60:
+            progress(f"Waiting for {name} over SSH. {status}")
+            last_notice = time.monotonic()
+        return None
+
+    progress(f"Waiting for {name} over SSH.")
+    try:
+        return wait_for(check_guest, minutes)
+    except TimeoutError as exc:
+        checkpoint = ubuntu_console_checkpoint(job["id"])
+        raise TimeoutError(
+            f"SSH access to {name} was not ready within {minutes} minutes. "
+            f"Last check: {status} {checkpoint}"
+        ) from exc
+
+
+def ubuntu_installer_status(host, port, known_hosts):
+    """Distinguish a reachable installer from a temporary loss of its SSH session."""
+    try:
+        result = linux_command(
+            host, port, known_hosts,
+            "if grep -Fq '***** HOLD 2 *****' /reinstall.log 2>/dev/null; then echo INSTALL_DONE; "
+            "else echo INSTALL_RUNNING; fi\n",
+            timeout=20, check=False, shell="sh -s")
+    except sp.TimeoutExpired:
+        return "SSH_UNAVAILABLE"
+    if "host key verification failed" in result.stderr.lower():
+        raise ValueError("The Alpine installer's SSH host key could not be verified.")
+    if result.returncode:
+        return "SSH_UNAVAILABLE"
+    return "INSTALL_DONE" if "INSTALL_DONE" in result.stdout.splitlines() else "INSTALL_RUNNING"
+
+
+def stage_ubuntu_26_10(job, host, port, known_hosts, previous_boot_key):
+    """Stage the pinned fresh Ubuntu image, reboot into Alpine and wait for HOLD 2."""
+    key = registered_guest_ssh_key()
+    key_b64 = base64.b64encode(key.encode("utf-8")).decode("ascii")
+    expected_sha = "edd85c6ce1c371cd8a9817b50ecd3ae7a203bd551e4970f4ec95c924cb8ee545"
+    installer_base = ("https://raw.githubusercontent.com/bin456789/reinstall/"
+                      "6e9dea7d22615e3b5223abc88667cf30d91f7e2c")
+    script = f"""set -euo pipefail
+install -d -m 0700 /root/ubuntu26-install
+cd /root/ubuntu26-install
+curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 {shlex.quote(installer_base + '/reinstall.sh')} -o reinstall-upstream.sh
+printf '%s  %s\\n' {shlex.quote(expected_sha)} reinstall-upstream.sh | sha256sum -c -
+# Keep trans.sh and other files fetched by the installer on the verified revision.
+sed -e 's|^confhome=.*|confhome={installer_base}|' -e 's|^confhome_cn=.*|confhome_cn=|' reinstall-upstream.sh > reinstall.sh
+grep -Fxq 'confhome={installer_base}' reinstall.sh
+printf '%s' {shlex.quote(key_b64)} | base64 -d > /root/ubuntu26-install/guest.pub
+chmod 0600 /root/ubuntu26-install/guest.pub
+guest_key=$(cat /root/ubuntu26-install/guest.pub)
+bash /root/ubuntu26-install/reinstall.sh ubuntu 26.10 --username root --ssh-key \"$guest_key\" --ssh-port 22 --hold 2
+"""
+    progress("Downloading and staging the Ubuntu 26.10 installer.")
+    linux_command(host, port, known_hosts, script, timeout=360)
+    job["ssh_pin_phase"] = f"alpine-run-{active_run}"
+    write(job_path, job)
+    progress("Ubuntu 26.10 installer staged; rebooting the KVM guest into its install environment.")
+    linux_command(host, port, known_hosts,
+                  "(sleep 2; systemctl reboot --no-wall || reboot -f) >/dev/null 2>&1 &\n",
+                  timeout=15)
+    host, port, alpine_hosts, alpine_key, _ = wait_for_ubuntu_guest(
+        job, previous_boot_key, name="the Alpine installer",
+        probe="test -s /etc/alpine-release && echo ALPINE_READY\n",
+        ready_marker="ALPINE_READY", minutes=20)
+    progress("Ubuntu installer environment is online; waiting for the fresh image and SSH key setup to finish.")
+    deadline = time.monotonic() + 45 * 60
+    last_notice = time.monotonic()
+    status = "INSTALL_RUNNING"
+    while time.monotonic() < deadline:
+        status = ubuntu_installer_status(host, port, alpine_hosts)
+        if status == "INSTALL_DONE":
+            progress("Fresh Ubuntu 26.10 image installation completed and is held for final guest setup.")
+            linux_command(host, port, alpine_hosts,
+                          "sync; (sleep 2; reboot -f) >/dev/null 2>&1 &\n",
+                          timeout=15, shell="sh -s")
+            job["ssh_pin_phase"] = f"ubuntu-run-{active_run}"
+            write(job_path, job)
+            return wait_for_ubuntu_guest(
+                job, alpine_key, name="fresh Ubuntu 26.10",
+                probe='. /etc/os-release\n'
+                      'test "$ID" = ubuntu && test "$VERSION_ID" = 26.10 && echo UBUNTU_GUEST_READY\n',
+                ready_marker="UBUNTU_GUEST_READY", minutes=25)
+        if time.monotonic() - last_notice > 120:
+            if status == "SSH_UNAVAILABLE":
+                progress("Alpine installer SSH is temporarily unavailable; waiting to confirm image installation.")
+            else:
+                progress("Alpine installer SSH is responding; waiting for the image installation to complete.")
+            last_notice = time.monotonic()
+        time.sleep(15)
+    checkpoint = ubuntu_console_checkpoint(job["id"])
+    ssh_status = "unavailable" if status == "SSH_UNAVAILABLE" else "responding"
+    raise TimeoutError(
+        f"Ubuntu 26.10 image installation did not report completion within 45 minutes. "
+        f"Alpine SSH was {ssh_status} on the last check. {checkpoint}"
+    )
+
+
+def ubuntu_setup_script(job, host, port, known_hosts):
+    timezone = LINUX_TIMEZONES.get(job.get("timezone") or g.cfg["timezone"])
+    keyboard = LINUX_KEYBOARDS.get(job.get("keyboard") or g.cfg["keyboard"])
+    network_mode = ubuntu_network_mode(job)
+    if not timezone or not keyboard:
+        raise ValueError("The selected Linux time zone or keyboard layout has no Ubuntu mapping.")
+    password = secrets.token_urlsafe(24) + "Aa1!"
+    login_path = g.PRIVATE / f"linux-login-{job['id']}.json"
+    write(login_path, {"user": "vast", "password": password})
+    os.chmod(login_path, 0o600)
+    script_path = g.ROOT / "ubuntu-setup.sh"
+    if not script_path.is_file():
+        raise FileNotFoundError("ubuntu-setup.sh is missing from this repository checkout.")
+    setup = script_path.read_text(encoding="utf-8")
+    remote_script = (f"export VAST_TIMEZONE={shlex.quote(timezone)}\n"
+                     f"export VAST_KEYBOARD={shlex.quote(keyboard)}\n"
+                     f"export VAST_NETWORK_MODE={shlex.quote(network_mode)}\n"
+                     f"export VAST_DESKTOP_PASSWORD={shlex.quote(password)}\n" + setup)
+    network_name = "Tailscale" if network_mode == "tailscale" else "FRITZ!Box WireGuard"
+    progress(f"Installing the Ubuntu Xfce desktop, current NVIDIA driver, virtual display, {network_name} and Sunshine.")
+    result = linux_command(host, port, known_hosts, remote_script, timeout=3600, check=False)
+    if result.returncode:
+        raise RuntimeError(f"Ubuntu desktop setup failed with exit code {result.returncode}; see /var/log/vast-gaming-setup.log.")
+    if job.get("smb"):
+        configure_ubuntu_storage(host, port, known_hosts)
+    if network_mode == "fritz-wireguard":
+        address, routes = configure_ubuntu_wireguard(host, port, known_hosts)
+        job["wireguard_guest_ip"] = address
+        pref.update(job["id"], wireguard_routes=list(routes), wireguard_guest_ip=address)
+    return login_path
+
+
+def configure_ubuntu_wireguard(host, port, known_hosts):
+    profile, address, routes = normalized_wireguard_profile()
+    script_path = g.ROOT / "ubuntu-wireguard.sh"
+    if not script_path.is_file():
+        raise FileNotFoundError("ubuntu-wireguard.sh is missing from this repository checkout.")
+    encoded = base64.b64encode(profile.encode("utf-8")).decode("ascii")
+    setup = script_path.read_text(encoding="utf-8")
+    remote_script = f"export VAST_WG_CONFIG_B64={shlex.quote(encoded)}\n" + setup
+    progress("Installing the saved FRITZ!Box profile as a split tunnel; Vast SSH and internet keep their existing route.")
+    result = linux_command(host, port, known_hosts, remote_script, timeout=600, check=False)
+    if result.returncode or "VAST_WIREGUARD_SETUP=complete" not in result.stdout.splitlines():
+        raise RuntimeError("FRITZ!Box WireGuard setup failed; see /var/log/vast-gaming-wireguard-setup.log.")
+    return address, routes
+
+
+def deduplicate_ubuntu_sunshine_clients(host, port, known_hosts):
+    """Remove only repeated records for byte-equivalent client certificates."""
+    script_path = g.ROOT / "ubuntu_sunshine_state.py"
+    if not script_path.is_file():
+        raise FileNotFoundError("ubuntu_sunshine_state.py is missing from this repository checkout.")
+    script = script_path.read_text(encoding="utf-8")
+    remote = ("set -eu\ninstall -d -m 0700 /run/vast-wizard\n"
+              "cat > /run/vast-wizard/sunshine-state.py <<'VAST_SUNSHINE_STATE_PY'\n" + script +
+              "\nVAST_SUNSHINE_STATE_PY\nchmod 0700 /run/vast-wizard/sunshine-state.py\n"
+              "if python3 /run/vast-wizard/sunshine-state.py; then rc=0; else rc=$?; fi\n"
+              "rm -f /run/vast-wizard/sunshine-state.py\nexit $rc\n")
+    result = linux_command(host, port, known_hosts, remote, timeout=90, check=False)
+    if result.returncode:
+        raise RuntimeError("Sunshine client certificates could not be checked safely; pairing was not started.")
+    match = re.search(r"^SUNSHINE_CLIENT_CERTIFICATES before=(\d+) after=(\d+) removed=(\d+)$",
+                      result.stdout, re.M)
+    if not match:
+        raise RuntimeError("Sunshine did not confirm its client-certificate state check.")
+    return tuple(int(value) for value in match.groups())
+
+
+def configure_ubuntu_storage(host, port, known_hosts):
+    storage = read(storage_path)
+    share = str(storage.get("Share") or "").strip().replace("\\", "/")
+    username = str(storage.get("Username") or "").strip()
+    password = str(storage.get("Password") or "")
+    vhdx_path = str(storage.get("Vhdx") or "") if storage.get("MountVhdx", True) else ""
+    if not re.fullmatch(r"//[^/]+/[^/]+", share) or not username or not password:
+        raise ValueError("The saved SMB share configuration is incomplete or invalid.")
+    if vhdx_path and not re.fullmatch(r"(?i)H:\\.+\.vhdx", vhdx_path):
+        raise ValueError("Expected the VHDX path on H:, such as H:\\NTFS.vhdx.")
+    script_path = g.ROOT / "ubuntu-storage.sh"
+    if not script_path.is_file():
+        raise FileNotFoundError("ubuntu-storage.sh is missing from this repository checkout.")
+    setup = script_path.read_text(encoding="utf-8")
+    remote_script = (f"export VAST_SMB_SHARE={shlex.quote(share)}\n"
+                     f"export VAST_SMB_USERNAME={shlex.quote(username)}\n"
+                     f"export VAST_SMB_PASSWORD={shlex.quote(password)}\n"
+                     f"export VAST_VHDX_PATH={shlex.quote(vhdx_path)}\n" + setup)
+    progress("Configuring the optional Hetzner SMB share and writable NTFS VHDX.")
+    result = linux_command(host, port, known_hosts, remote_script, timeout=1800, check=False)
+    if result.returncode:
+        detail = " ".join((result.stdout + "\n" + result.stderr).split())
+        for secret in (password,):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = detail[-1200:] or "The storage script returned no diagnostic output."
+        raise RuntimeError(
+            f"Ubuntu SMB/VHDX setup failed (exit code {result.returncode}); "
+            f"see /var/log/vast-gaming-storage-setup.log. Last output: {detail}"
+        )
+
+
+def configure_ubuntu_sunshine(instance, host, port, known_hosts):
+    """Provision a separate Sunshine password without returning it in SSH output."""
+    login_path = g.PRIVATE / f"sunshine-login-{instance}.json"
+    password = read(login_path).get("password")
+    if not password:
+        password = secrets.token_urlsafe(24)
+        write(login_path, {"user": "vast", "password": password})
+        os.chmod(login_path, 0o600)
+    script = (g.ROOT / "ubuntu-sunshine-web.sh").read_text(encoding="utf-8")
+    remote = f"export VAST_SUNSHINE_PASSWORD={shlex.quote(password)}\n" + script
+    result = linux_command(host, port, known_hosts, remote, timeout=90, check=False)
+    if result.returncode:
+        raise RuntimeError(f"Sunshine Web UI configuration failed with exit code {result.returncode}.")
+    return password
+
+
+def ubuntu_sunshine_login_works(host, port, known_hosts, password):
+    """Check that the configured login can read Sunshine's loopback API."""
+    script = f"export VAST_SUNSHINE_PASSWORD={shlex.quote(password)}\n" + r"""python3 - <<'PY'
+import base64
+import os
+import ssl
+import urllib.request
+
+credentials = "vast:" + os.environ["VAST_SUNSHINE_PASSWORD"]
+header = "Basic " + base64.b64encode(credentials.encode()).decode()
+request = urllib.request.Request("https://127.0.0.1:47990/api/config",
+                                 headers={"Authorization": header})
+try:
+    with urllib.request.urlopen(request, context=ssl._create_unverified_context(), timeout=6) as reply:
+        if reply.status == 200 and "json" in reply.headers.get("Content-Type", ""):
+            print("SUNSHINE_AUTH_OK")
+except OSError:
+    pass
+PY
+"""
+    result = linux_command(host, port, known_hosts, script, timeout=20, check=False)
+    return result.returncode == 0 and "SUNSHINE_AUTH_OK" in result.stdout.splitlines()
+
+
+def verify_ubuntu_setup(host, port, known_hosts):
+    """Return concise desktop, transport and Sunshine checks without credentials."""
+    result = linux_command(host, port, known_hosts, r"""set -eu
+. /etc/os-release
+echo "UBUNTU=$PRETTY_NAME"
+echo "KERNEL=$(uname -r)"
+echo "NVIDIA=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n 1)"
+echo "TAILSCALED=$(systemctl is-active tailscaled || true)"
+echo "TAILSCALE_IPV4=$(tailscale ip -4 2>/dev/null | head -1 || true)"
+echo "WIREGUARD=$(systemctl is-active wg-quick@fritz-home.service 2>/dev/null || true)"
+echo "WIREGUARD_IPV4=$(ip -o -4 addr show dev fritz-home 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
+echo "DISPLAY_MANAGER=$(systemctl is-active lightdm || true)"
+session_id=$(loginctl list-sessions --no-legend | awk '$3 == "vast" && $6 == "user" {print $1; exit}')
+echo "SESSION_TYPE=$(loginctl show-session "$session_id" -p Type --value 2>/dev/null || true)"
+if runuser -u vast -- test -w /home/vast/.config; then
+  echo "XDG_CONFIG_WRITABLE=active"
+else
+  echo "XDG_CONFIG_WRITABLE=inactive"
+fi
+if pgrep -u vast -x xfconfd >/dev/null; then
+  echo "XFCONF_DAEMON=active"
+else
+  echo "XFCONF_DAEMON=inactive"
+fi
+xfce_session=active
+for process in xfce4-session xfconfd xfwm4 xfce4-panel xfdesktop; do
+  if ! pgrep -u vast -x "$process" >/dev/null; then
+    xfce_session=inactive
+  fi
+done
+echo "XFCE_SESSION=$xfce_session"
+if DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr --query 2>/dev/null | awk '/^HDMI-0 connected/ {connected=1} connected && /^[[:space:]]+1920x1080[[:space:]]+60[.]00/ {ok=1} END {exit !ok}'; then
+  echo "VIRTUAL_DISPLAY=1920x1080@60"
+else
+  echo "VIRTUAL_DISPLAY=missing"
+fi
+echo "SUNSHINE_PROCESS=$(pgrep -u vast -x sunshine >/dev/null && echo active || echo not-running)"
+echo "SUNSHINE_H264_NVENC=$(grep -q 'Found H.264 encoder: h264_nvenc' /home/vast/.config/sunshine/sunshine.log && echo active || echo missing)"
+echo "SUNSHINE_HEVC_NVENC=$(grep -q 'Found HEVC encoder: hevc_nvenc' /home/vast/.config/sunshine/sunshine.log && echo active || echo missing)"
+vast_uid=$(id -u vast)
+if runuser -u vast -- env XDG_RUNTIME_DIR="/run/user/$vast_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$vast_uid/bus" pactl list short sources 2>/dev/null | awk '$2 ~ /[.]monitor$/ {found=1} END {exit !found}'; then
+  echo "AUDIO_MONITOR=available"
+else
+  echo "AUDIO_MONITOR=missing"
+fi
+echo "SUNSHINE_UI=$(curl -k -s -o /dev/null -w '%{http_code}' https://127.0.0.1:47990 || true)"
+""", timeout=60, check=False)
+    return result
+
+
+def ubuntu_tailscale_login(host, port, known_hosts):
+    """Request a browser sign-in link using the guest's verified SSH connection."""
+    status_result = linux_command(host, port, known_hosts, "tailscale status --json\n",
+                                  timeout=15, check=False)
+    if status_result.returncode == 255:
+        raise RuntimeError("The Wizard could not connect to the Ubuntu guest over verified SSH.")
+    try:
+        status = json.loads(status_result.stdout)
+    except ValueError:
+        status = {}
+    if status.get("BackendState") == "Running":
+        return "Tailscale is connected. You can now pair Moonlight with Sunshine.", "ready", None
+    if status.get("BackendState") == "NeedsMachineAuth":
+        return ("Approve this device in your Tailscale admin console to finish joining the network.",
+                "awaiting_tailscale", None)
+    link = status.get("AuthURL") or ""
+    if not TAILSCALE_LOGIN_URL.fullmatch(link):
+        # A nonzero exit is normal here if the browser sign-in is still pending.
+        result = linux_command(host, port, known_hosts, "tailscale up --timeout=12s\n",
+                               timeout=25, check=False)
+        if result.returncode == 0:
+            return "Tailscale is connected. You can now pair Moonlight with Sunshine.", "ready", None
+        match = TAILSCALE_LOGIN_URL.search(result.stdout + "\n" + result.stderr)
+        link = match.group() if match else None
+    if link:
+        return ("Approve this VM in Tailscale, then pair Moonlight with Sunshine.",
+                "awaiting_tailscale", link)
+    return ("Tailscale did not return a sign-in link. Try again in the Wizard or run "
+            "`sudo tailscale up` over SSH.", "awaiting_tailscale", None)
+
+
+def refresh_ubuntu_tailscale(instance):
+    """Update the Tailscale step for the current completed Ubuntu deployment."""
+    job = read(job_path)
+    if (active_instance != instance or job.get("id") != instance or
+            state.get("stage") != "done" or not state.get("ubuntu_tailscale")):
+        raise ValueError("Tailscale sign-in is available for the current completed Ubuntu deployment.")
+    item = vast("GET", f"instances/{instance}/")["instances"]
+    endpoint = direct_ssh_endpoint(item)
+    if item.get("machine_id") != job.get("machine") or item.get("actual_status") != "running" or not endpoint:
+        raise ValueError("The Ubuntu rental must be running on the deployment's original machine with direct SSH.")
+    path = g.PRIVATE / f"ubuntu-run-{active_run}-{instance}.hosts"
+    if not path.is_file():
+        raise ValueError("The saved Ubuntu SSH host key was not found.")
+    try:
+        message, status, link = ubuntu_tailscale_login(*endpoint, path)
+    except (RuntimeError, sp.SubprocessError) as exc:
+        raise ValueError("The Wizard could not reach Tailscale over the saved Ubuntu SSH connection.") from exc
+    pref.update(instance, status=status)
+    if not state.get("message", "").endswith(message) or link != state.get("link"):
+        record = next((entry for entry in pref.records() if entry.get("instance") == instance), {})
+        progress(message, "done", link=link, ubuntu_tailscale=True,
+                 ubuntu_network_mode="tailscale", ubuntu_setup=record.get("ubuntu_setup"))
+    elif status == "ready":
+        state.update(ubuntu_tailscale=True, ubuntu_network_mode="tailscale")
+    return {"ok": True}
+
+
+def ubuntu_transport_address(job, endpoint, known_hosts):
+    host, port = endpoint[:2]
+    mode = ubuntu_network_mode(job)
+    if mode == "fritz-wireguard":
+        result = linux_command(host, port, known_hosts,
+                               "systemctl is-active --quiet wg-quick@fritz-home.service && "
+                               "ip -o -4 addr show dev fritz-home | awk '{split($4,a,\"/\"); print a[1]; exit}'\n",
+                               timeout=20, check=False)
+        if result.returncode:
+            raise RuntimeError("The FRITZ!Box WireGuard interface is not active on the Ubuntu guest.")
+        try:
+            address = str(ipaddress.IPv4Address(result.stdout.strip().splitlines()[-1]))
+        except (IndexError, ValueError) as exc:
+            raise RuntimeError("The WireGuard interface has no usable IPv4 address.") from exc
+        if job.get("wireguard_guest_ip") and address != job["wireguard_guest_ip"]:
+            raise RuntimeError("The active WireGuard address does not match the saved profile.")
+        return address
+    result = linux_command(host, port, known_hosts, "tailscale status --json\n", timeout=20, check=False)
+    try:
+        status = json.loads(result.stdout)
+    except ValueError:
+        status = {}
+    if result.returncode or status.get("BackendState") != "Running":
+        raise RuntimeError("Sign in to Tailscale before pairing Moonlight.")
+    result = linux_command(host, port, known_hosts, "tailscale ip -4\n", timeout=20, check=False)
+    try:
+        return str(ipaddress.IPv4Address(result.stdout.strip().splitlines()[0]))
+    except (IndexError, ValueError) as exc:
+        raise RuntimeError("Tailscale did not return a usable VM address.") from exc
+
+
+def pair_ubuntu_moonlight(instance, *, require_done=True, progress_event=True):
+    """Idempotently pair this local Moonlight client with the current Ubuntu guest."""
+    job = read(job_path)
+    if job.get("id") != instance or job.get("os_target") != "ubuntu-26.10":
+        raise ValueError("Moonlight pairing is available for the current Ubuntu deployment only.")
+    if require_done and (active_instance != instance or state.get("stage") != "done"):
+        raise ValueError("Wait for the current Ubuntu deployment to finish before pairing Moonlight.")
+    item = vast("GET", f"instances/{instance}/")["instances"]
+    endpoint = direct_ssh_endpoint(item)
+    if item.get("machine_id") != job.get("machine") or item.get("actual_status") != "running" or not endpoint:
+        raise ValueError("The Ubuntu rental must be running on the deployment's original machine with direct SSH.")
+    path = g.PRIVATE / f"ubuntu-run-{active_run}-{instance}.hosts"
+    if not path.is_file():
+        raise ValueError("The saved Ubuntu SSH host key was not found.")
+    if not shutil.which(g.cfg["moonlight"]):
+        raise ValueError("Set the Moonlight executable path in private/config.json.")
+    address = ubuntu_transport_address(job, endpoint, path)
+    event_stage = state.get("stage", "done")
+    if progress_event:
+        progress("Checking Sunshine's saved Moonlight client certificates before pairing.", event_stage)
+    before, after, removed = deduplicate_ubuntu_sunshine_clients(*endpoint, path)
+    if progress_event:
+        progress(f"Sunshine client-certificate check: {before} entries, {after} unique; removed {removed} exact duplicates.", event_stage)
+    login_path = g.PRIVATE / f"sunshine-login-{instance}.json"
+    credentials = read(login_path)
+    if not credentials.get("user") or not credentials.get("password"):
+        raise ValueError("The local Sunshine login record is missing; pairing was not started.")
+    host, port = endpoint[:2]
+    ssh_program = g.ssh_tool("ssh")
+    if not ssh_program:
+        raise ValueError("OpenSSH is required for the verified Sunshine pairing tunnel.")
+    ssh_command = [ssh_program, "-o", "UserKnownHostsFile=" + path.resolve().as_posix(),
+                   "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
+                   "-p", str(port), "root@" + host]
+    pairing_error = None
+    try:
+        g.pair(auto=True, target_ip=address, ssh_command=ssh_command,
+               sunshine_user=credentials["user"], sunshine_password=credentials["password"])
+    except Exception as exc:
+        pairing_error = exc
+    # Sunshine may append a new named-device record when the same Moonlight
+    # certificate pairs again. Reconcile exact certificate duplicates after
+    # the PIN exchange too, while preserving distinct existing clients.
+    try:
+        _, after_count, after_removed = deduplicate_ubuntu_sunshine_clients(*endpoint, path)
+    except Exception as exc:
+        raise RuntimeError("Moonlight pairing finished, but Sunshine's client-certificate cleanup failed.") from exc
+    removed += after_removed
+    if pairing_error:
+        raise RuntimeError(f"Moonlight pairing did not complete ({type(pairing_error).__name__}).") from pairing_error
+    pref.update(instance, moonlight_pairing={"time": pref.now(), "transport": ubuntu_network_mode(job),
+                                             "address": address, "duplicates_removed": removed})
+    if progress_event:
+        progress(f"Moonlight pairing is ready over {('FRITZ!Box WireGuard' if ubuntu_network_mode(job) == 'fritz-wireguard' else 'Tailscale')} at {address}; Sunshine client certificates are deduplicated ({after_count} unique, {removed} removed).",
+                 event_stage, ubuntu_tailscale=(ubuntu_network_mode(job) == "tailscale"),
+                 ubuntu_network_mode=ubuntu_network_mode(job), ubuntu_setup=state.get("ubuntu_setup"))
+    return {"address": address, "duplicates_removed": removed}
 
 
 def error_details(error):
@@ -926,6 +1920,10 @@ def error_details(error):
 
 def deploy(job):
     try:
+        target_os = job.get("os_target") or g.cfg.get("deployment_os", "windows11")
+        if target_os not in ("windows11", "windows-server-2025", "ubuntu-26.10"):
+            raise ValueError("Unsupported deployment operating system.")
+        network_mode = ubuntu_network_mode(job) if target_os == "ubuntu-26.10" else "tailscale"
         progress(f"Waiting for instance {job['id']} and SSH.")
         host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
         pref.update(job["id"], udp_requested=True, udp_host_port=udp_host_port)
@@ -945,7 +1943,10 @@ def deploy(job):
                 "No Tailscale packages were installed and the disk was not changed. "
                 f"Detected: {summary}."
             )
-        progress("Checking the Linux guest's CPU socket/core/thread layout before changing its disk.")
+        if target_os == "windows11":
+            progress("Checking the Linux guest's CPU socket/core/thread layout before changing its disk.")
+        else:
+            progress("Recording the Linux CPU topology for diagnostics; this OS selection does not reject the layout.")
         topology = linux_cpu_topology(host, port, path)
         topology["vast_advertised_vcpus"] = job.get("vcpus")
         pref.update(job["id"], linux_preflight=topology)
@@ -955,25 +1956,139 @@ def deploy(job):
         cores = topology["cores_per_socket"]
         threads = topology["threads_per_core"]
         progress(f"Linux CPU preflight: {count} logical CPUs; {sockets} sockets × {cores} cores × {threads} threads.")
-        if sockets >= 4 and cores == 1:
-            record_cpu_topology_unsuitable(job, topology)
-            pref.update(job["id"], cpu_topology_unsuitable=True)
-            auto_destroy_unsuitable_cpu_instance(job, topology)
-            return
-        advertised = job.get("vcpus")
-        if advertised is not None and count < int(round(float(advertised))):
-            raise ValueError(f"Linux exposes {count} vCPUs, but Vast advertises {advertised:g}; Windows installation stopped before disk changes.")
+        if target_os == "windows11":
+            if sockets >= 4 and cores == 1:
+                record_cpu_topology_unsuitable(job, topology)
+                pref.update(job["id"], cpu_topology_unsuitable=True)
+                auto_destroy_unsuitable_cpu_instance(job, topology)
+                return
+            advertised = job.get("vcpus")
+            if advertised is not None and count < int(round(float(advertised))):
+                raise ValueError(f"Linux exposes {count} vCPUs, but Vast advertises {advertised:g}; Windows installation stopped before disk changes.")
+        elif target_os == "windows-server-2025":
+            pref.update(job["id"], server2025_cpu_topology_accepted=True)
+        else:
+            pref.update(job["id"], ubuntu_cpu_topology_accepted=True)
 
-        progress("Checking outbound UDP and Vast's UDP 41641 mapping from Linux.")
-        network = tailscale_linux_preflight(host, port, path, udp_host_port)
+        if network_mode == "tailscale":
+            progress("Checking outbound UDP and Vast's UDP 41641 mapping from Linux.")
+            network = tailscale_linux_preflight(host, port, path, udp_host_port)
+        else:
+            network = {"udp_outbound": None, "vast_udp_mapped": bool(udp_host_port),
+                       "vast_udp_host_port": udp_host_port,
+                       "assessment": "Tailscale preflight skipped; the selected FRITZ!Box WireGuard profile is checked before rental and installed after Ubuntu."}
         pref.update(job["id"], tailscale_preflight=network)
         save_host_observation(record_host_preflight, job.get("host_id"), job["id"], active_run, topology, network)
-        progress(f"Tailscale preflight: {network['assessment']}. UDP outbound: {network['udp_outbound']}; "
-                 f"Vast UDP mapping: {udp_host_port or 'none'}.")
+        if network_mode == "tailscale":
+            progress(f"Tailscale preflight: {network['assessment']}. UDP outbound: {network['udp_outbound']}; "
+                     f"Vast UDP mapping: {udp_host_port or 'none'}.")
+        else:
+            progress("FRITZ!Box WireGuard selected. Its split-tunnel profile will be applied after the fresh Ubuntu install.")
+        if target_os == "ubuntu-26.10":
+            progress("Linux CPU topology is recorded for diagnostics; the Windows-only socket rejection is skipped for Ubuntu.")
+            host, port, path, fingerprint, udp_host_port = stage_ubuntu_26_10(
+                job, host, port, path, fingerprint)
+            login_path = ubuntu_setup_script(job, host, port, path)
+            progress("Configuring the Sunshine Web UI and its login.")
+            sunshine_password = configure_ubuntu_sunshine(job["id"], host, port, path)
+            transport_name = "Tailscale" if network_mode == "tailscale" else "FRITZ!Box WireGuard"
+            progress(f"Ubuntu desktop, NVIDIA, {transport_name} and Sunshine are configured; rebooting to load the NVIDIA driver and start the virtual display.")
+            linux_command(host, port, path,
+                          "(sleep 2; systemctl reboot --no-wall || reboot -f) >/dev/null 2>&1 &\n",
+                          timeout=15, check=False)
+            job["ssh_pin_phase"] = f"ubuntu-run-{active_run}"
+            write(job_path, job)
+
+            xfce_wait_started = None
+
+            def wait_ubuntu_services():
+                nonlocal xfce_wait_started
+                endpoint = find_guest(job)
+                if not endpoint:
+                    return None
+                test_host, test_port, test_path, _, _ = endpoint
+                check_result = verify_ubuntu_setup(test_host, test_port, test_path)
+                if check_result.returncode == 0:
+                    values = dict(line.split("=", 1) for line in check_result.stdout.splitlines()
+                                  if "=" in line)
+                    if values.get("XDG_CONFIG_WRITABLE") != "active":
+                        raise RuntimeError(
+                            "The Ubuntu desktop account cannot write /home/vast/.config. "
+                            "Xfce and Sunshine will not start correctly; inspect ownership and setup logs."
+                        )
+                    desktop_login_ready = (values.get("DISPLAY_MANAGER") == "active" and
+                                           values.get("SESSION_TYPE") == "x11" and
+                                           values.get("SUNSHINE_PROCESS") == "active")
+                    if desktop_login_ready and values.get("XFCE_SESSION") != "active":
+                        if xfce_wait_started is None:
+                            xfce_wait_started = time.monotonic()
+                        elif time.monotonic() - xfce_wait_started > 90:
+                            raise RuntimeError(
+                                "LightDM and Sunshine are running, but the Xfce desktop session "
+                                "did not finish starting. Check xfconfd and /home/vast/.config ownership."
+                            )
+                    else:
+                        xfce_wait_started = None
+                    transport_ready = (values.get("TAILSCALED") == "active" if network_mode == "tailscale"
+                                       else values.get("WIREGUARD") == "active" and
+                                       values.get("WIREGUARD_IPV4") == job.get("wireguard_guest_ip"))
+                    if (values.get("NVIDIA") and transport_ready and
+                            values.get("DISPLAY_MANAGER") == "active" and
+                            values.get("SESSION_TYPE") == "x11" and
+                            values.get("XFCONF_DAEMON") == "active" and
+                            values.get("XFCE_SESSION") == "active" and
+                            values.get("VIRTUAL_DISPLAY") == "1920x1080@60" and
+                            values.get("SUNSHINE_PROCESS") == "active" and
+                            values.get("SUNSHINE_H264_NVENC") == "active" and
+                            values.get("SUNSHINE_HEVC_NVENC") == "active" and
+                            values.get("AUDIO_MONITOR") == "available" and
+                            values.get("SUNSHINE_UI") in ("200", "401") and
+                            ubuntu_sunshine_login_works(test_host, test_port, test_path, sunshine_password)):
+                        return endpoint, values
+                return None
+
+            endpoint, values = wait_for(wait_ubuntu_services, 15)
+            host, port, path, fingerprint, udp_host_port = endpoint
+            pref.update(job["id"], ubuntu_setup=values, linux_login_file=str(login_path.relative_to(g.ROOT)))
+            progress(f"Sunshine Web UI login · Username: vast · Password: {sunshine_password}")
+            if network_mode == "tailscale":
+                progress("Requesting a Tailscale sign-in link from the Ubuntu guest.")
+                try:
+                    network_message, status, link = ubuntu_tailscale_login(host, port, path)
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    network_message = "Tailscale sign-in is pending. Use Check Tailscale sign-in to try again."
+                    status, link = "awaiting_tailscale", None
+                address = values.get("TAILSCALE_IPV4", "")
+            else:
+                network_message = (f"FRITZ!Box WireGuard is active at {job['wireguard_guest_ip']}; "
+                                   "this profile routes the home LAN and leaves Vast internet/SSH unchanged.")
+                status, link = "ready", None
+                address = job["wireguard_guest_ip"]
+            pair_message = ""
+            if network_mode == "fritz-wireguard" and job.get("pair"):
+                try:
+                    pair_ubuntu_moonlight(job["id"], require_done=False, progress_event=True)
+                    pair_message = " Moonlight was paired from this computer."
+                except (OSError, RuntimeError, TimeoutError, ValueError, sp.SubprocessError) as exc:
+                    pair_message = (f" Automatic Moonlight pairing did not finish ({type(exc).__name__}); "
+                                    "use Pair Moonlight in the Wizard to retry.")
+            message = ("Ubuntu 26.10 desktop is ready. "
+                       f"Desktop login: vast (password saved in {login_path.relative_to(g.ROOT)}). "
+                       "The X11 virtual display is verified at 1920×1080; Sunshine and NVIDIA NVENC are active. "
+                       "The PipeWire audio monitor is available. "
+                       f"Sunshine's Web UI is available on port 47990 at {address}. "
+                       f"{network_message}{pair_message}")
+            pref.update(job["id"], status=status, finished=pref.now(), network_mode=network_mode,
+                        ubuntu_setup=values, login_file=str(login_path.relative_to(g.ROOT)))
+            progress(message, "done", link=link, ubuntu_tailscale=(network_mode == "tailscale"),
+                     ubuntu_network_mode=network_mode, ubuntu_setup=values)
+            return
         progress(f"Linux SSH key was captured and pinned automatically ({fingerprint}). Preparing Windows.")
         answers = iter([host, str(port), f"ERASE {host}:{port}", "y"])
-        g.install(lambda _: next(answers), path)
-        configure(job)
+        g.install(lambda _: next(answers), path, target=target_os)
+        job["windows_ssh"] = {"host": host, "port": port, "known_hosts": g.cfg["known_hosts"]}
+        write(job_path, job)
+        finish_windows_install(job)
     except Exception as exc:
         pref.update(job["id"], status="error", finished=pref.now())
         # Process arguments and guest output may contain private information.
@@ -988,8 +2103,14 @@ def deploy(job):
 
 def rent(data):
     global active_instance, active_started, active_run, state
+    if state.get("stage") in ("working", "verify"):
+        raise ValueError("A deployment is already running. Wait for it to finish first.")
     if data.get("revision") != revision:
         raise ValueError("Search again before booking.")
+    os_target = data.get("os_target", g.cfg.get("deployment_os", "windows11"))
+    if os_target not in ("windows11", "windows-server-2025", "ubuntu-26.10"):
+        raise ValueError("Choose Windows 11, Windows Server 2025, or Ubuntu 26.10 before renting.")
+    network_mode = network_mode_for(os_target, data)
     selected = catalog.get(int(data["id"]))
     if not selected or data.get("confirmation") != f"RENT {selected['id']}":
         raise ValueError("Confirm the selected rental.")
@@ -1039,7 +2160,9 @@ def rent(data):
     guest_ssh_key = registered_guest_ssh_key()
     payload = dict(client_id="me", image="docker.io/vastai/kvm:ubuntu_terminal",
                    runtype="args", args_str="", disk=g.cfg["disk"],
-                   label="Windows Gaming", target_state="running",
+                   label={"ubuntu-26.10": "Ubuntu Gaming",
+                          "windows-server-2025": "Windows Server 2025 Gaming"}.get(os_target, "Windows Gaming"),
+                   target_state="running",
                    env={"-p 22:22": "1", "-p 41641:41641/udp": "1",
                         "SSH_PUBLIC_KEY": guest_ssh_key})
     progress("Submitting the rental request. Do not retry until Vast confirms the result.")
@@ -1053,7 +2176,9 @@ def rent(data):
     job = dict(id=int(result["new_contract"]), machine=int(selected["machine_id"]),
                host_id=selected.get("host_id"), offer_id=int(selected["id"]),
                vcpus=selected.get("cpu_cores_effective"),
-               smb=data["smb"], pair=data["pair"], kvm_guest_required=True)
+               smb=data["smb"], pair=data["pair"], kvm_guest_required=True,
+               os_target=os_target, network_mode=network_mode,
+               timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     if g.CONFIG.exists():
         write(g.PRIVATE / f"before-{job['id']}.json", read(g.CONFIG))
     write(job_path, job)
@@ -1067,7 +2192,8 @@ def rent(data):
                                "ports": ["22/tcp", "41641/udp"],
                                "guest_ssh_key_injected": True,
                                "template_hash_id": None},
-                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
+                timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], os_target=os_target,
+                network_mode=network_mode)
     active_instance = job["id"]
     active_started = started
     active_run = 1
@@ -1105,6 +2231,10 @@ def reuse_instance(data):
         raise ValueError("A deployment is already running. Wait for it to finish first.")
     if data.get("confirmation") != f"DEPLOY {instance}":
         raise ValueError(f"Type DEPLOY {instance} to confirm this existing rental.")
+    os_target = data.get("os_target", g.cfg.get("deployment_os", "windows11"))
+    if os_target not in ("windows11", "windows-server-2025", "ubuntu-26.10"):
+        raise ValueError("Choose Windows 11, Windows Server 2025, or Ubuntu 26.10 before deploying.")
+    network_mode = network_mode_for(os_target, data)
     current = next((item for item in list_instances() if int(item.get("id", -1)) == instance), None)
     if not current:
         raise ValueError(f"Instance {instance} is no longer present in your Vast account.")
@@ -1128,7 +2258,9 @@ def reuse_instance(data):
                     status="rented", comment="", timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"])
     job = {"id": instance, "machine": int(current["machine_id"]), "host_id": current.get("host_id"),
            "vcpus": current.get("cpu_cores_effective"), "smb": bool(data.get("smb")),
-           "pair": bool(data.get("pair")), "existing": True}
+           "pair": bool(data.get("pair")), "existing": True, "os_target": os_target,
+           "network_mode": network_mode,
+           "timezone": g.cfg["timezone"], "keyboard": g.cfg["keyboard"]}
     write(job_path, job)
     begin_existing_run(instance, hardware, data)
     threading.Thread(target=deploy, args=(job,), daemon=True).start()
@@ -1180,17 +2312,39 @@ def api(action):
     with lock:
         try:
             if action == "instances":
-                rows = [instance_summary(item) for item in list_instances()]
+                history = {str(record["instance"]): record for record in pref.records()}
+                rows = [instance_summary(item, history.get(str(item.get("id")))) for item in list_instances()]
                 rows.sort(key=lambda item: int(item.get("id") or 0), reverse=True)
                 return {"instances": rows}
+            if action == "ubuntu-tailscale":
+                return refresh_ubuntu_tailscale(int(data["id"]))
+            if action == "ubuntu-pair":
+                result = pair_ubuntu_moonlight(int(data["id"]))
+                history = next((entry for entry in pref.records() if entry.get("instance") == int(data["id"])), {})
+                state.update(stage="done", ubuntu_setup=history.get("ubuntu_setup"),
+                             ubuntu_network_mode=history.get("network_mode", "tailscale"),
+                             ubuntu_tailscale=history.get("network_mode", "tailscale") == "tailscale")
+                return {"ok": True, **result}
             if action == "reuse-instance":
                 return reuse_instance(data)
+            if action == "windows-reboot":
+                return start_windows_reboot(data)
             if action in ("delete-instance", "destroy-instance"):
                 return destroy_instance(action, data)
             if action == "init":
                 st = read(storage_path)
+                try:
+                    normalized_wireguard_profile()
+                    wireguard_available = True
+                except (OSError, ValueError):
+                    wireguard_available = False
+                network_mode = g.cfg.get("ubuntu_network_mode", "tailscale")
+                if network_mode == "fritz-wireguard" and not wireguard_available:
+                    network_mode = "tailscale"
                 return dict(stage=state.get("stage"), history=pref.records(), zones=list(pref.ZONES), layouts=list(pref.KEYS),
                             timezone=g.cfg["timezone"], keyboard=g.cfg["keyboard"], key=bool(g.cfg["vast_api_key"]), key_preview=(g.cfg["vast_api_key"][:2] + "*" * max(4, len(g.cfg["vast_api_key"])-4) + g.cfg["vast_api_key"][-2:] if len(g.cfg["vast_api_key"]) >= 4 else "****"), fields={k:g.cfg[k] for k in g.FIELDS},
+                            os_target=g.cfg.get("deployment_os", "windows11"),
+                            network_mode=network_mode, wireguard_available=wireguard_available,
                             europe_only=bool(g.cfg.get("europe_only", False)),
                             share=st.get("Share", ""), user=st.get("Username", ""),
                             path=st.get("Vhdx", ""), saved=bool(st.get("Password")),
@@ -1229,7 +2383,12 @@ def api(action):
             if action == "preferences":
                 if data["timezone"] not in pref.ZONES or data["keyboard"] not in pref.KEYS:
                     raise ValueError("Invalid regional settings.")
-                g.cfg.update(timezone=data["timezone"], keyboard=data["keyboard"])
+                os_target = data.get("os_target", g.cfg.get("deployment_os", "windows11"))
+                if os_target not in ("windows11", "windows-server-2025", "ubuntu-26.10"):
+                    raise ValueError("Invalid operating system selection.")
+                network_mode = network_mode_for(os_target, data)
+                g.cfg.update(timezone=data["timezone"], keyboard=data["keyboard"],
+                             deployment_os=os_target, ubuntu_network_mode=network_mode)
                 g.save()
                 return {"ok":True}
             if action == "search":
@@ -1269,7 +2428,7 @@ def api(action):
                 progress(message, "error")
                 return {"error":message}, 504
             return {"error":"Vast API request failed. Check access and try again."}, 400
-        except (ValueError, KeyError, OSError) as exc:
+        except (ValueError, KeyError, OSError, RuntimeError, TimeoutError, sp.SubprocessError) as exc:
             if action == "rent" and state["stage"] == "working" and active_instance is None:
                 progress(f"Rental was not confirmed: {exc}", "error")
             if action == "delete-instance":

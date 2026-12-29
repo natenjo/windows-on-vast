@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Open Hetzner Storage (SFTP)
+Comment=Browse Storage Box files over SSH without a filesystem mount
+Exec=/usr/local/bin/simplepod-storage-sftp.sh
+Icon=folder-network
+Terminal=false
+Categories=Network;FileTransfer;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mount Hetzner Storage (SSHFS)
+Comment=Mount Storage Box over SSHFS and open it in Dolphin
+Exec=konsole -e /usr/local/bin/simplepod-storage-sshfs.sh
+Icon=folder-network
+Terminal=false
+Categories=Network;FileTransfer;

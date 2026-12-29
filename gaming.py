@@ -42,6 +42,19 @@ def ssh_tool(name):
     return None
 
 
+def console_write(text):
+    """Write remote output even when Windows' active console codec is limited."""
+    stream = sys.stdout
+    text = str(text)
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+        stream.write(safe)
+    stream.flush()
+
+
 # Vast's API distinguishes a full virtual machine from a Docker container with
 # the `vm` create flag. Keep this probe shared by the console installer and the
 # browser wizard so neither can stage the destructive installer in a container.
@@ -56,6 +69,7 @@ fi
 printf 'vm=%s\ncontainer=%s\npid1=%s\nsystemd_state=%s\n' \
   "${vm:-unknown}" "${container:-unknown}" "${pid1:-unknown}" "${systemd_state:-unknown}"
 hostname
+lscpu | grep -E '^(CPU|Socket|Core|Thread|Model name)' || true
 lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS 2>&1
 '''
 
@@ -187,11 +201,18 @@ def moon(action, *args):
     return [cfg["moonlight"], action, str(ipaddress.IPv4Address(cfg["tail_ip"])), *args]
 
 
-def pair(auto=False):
-    if not auto:
+def pair(auto=False, *, target_ip=None, ssh_command=None,
+         sunshine_user=None, sunshine_password=None):
+    target_ip = str(ipaddress.IPv4Address(target_ip or cfg["tail_ip"]))
+
+    def moon_command(action, *args):
+        return [cfg["moonlight"], action, target_ip, *args]
+
+    if not auto and target_ip == cfg.get("tail_ip"):
         ask("moonlight", "Moonlight executable")
-    save()
-    if sp.run(moon("list"), stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=25).returncode == 0:
+    if ssh_command is None:
+        save()
+    if sp.run(moon_command("list"), stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=25).returncode == 0:
         print("Already paired.")
         return
     if not auto and input("App list unavailable. Start a NEW pairing? [y/N] ").lower() != "y":
@@ -200,7 +221,7 @@ def pair(auto=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    command = ssh()
+    command = ssh_command or ssh()
     tunnel = sp.Popen(command[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes",
                                      "-L", f"127.0.0.1:{port}:127.0.0.1:47990", command[-1]])
     try:
@@ -214,13 +235,14 @@ def pair(auto=False):
                 time.sleep(.25)
         else:
             raise TimeoutError("SSH tunnel")
-        enroll(port, auto)
+        enroll(port, auto, target_ip=target_ip,
+               sunshine_user=sunshine_user, sunshine_password=sunshine_password)
     finally:
         tunnel.terminate()
         tunnel.wait()
 
 
-def enroll(port, auto):
+def enroll(port, auto, *, target_ip=None, sunshine_user=None, sunshine_password=None):
     # Sunshine uses a self-signed certificate. The SSH host key authenticates the VM.
     session = requests.Session()
     session.trust_env = False
@@ -234,32 +256,40 @@ def enroll(port, auto):
         response.raise_for_status()
         return response.json()
 
-    if not cfg["sunshine_password"]:
-        cfg["sunshine_password"] = "" if auto else getpass.getpass("Sunshine password (blank for a new installation): ")
-        if not cfg["sunshine_password"]:
+    username = sunshine_user or cfg["sunshine_user"]
+    password = sunshine_password if sunshine_password is not None else cfg["sunshine_password"]
+    if not password:
+        password = "" if auto else getpass.getpass("Sunshine password (blank for a new installation): ")
+        if not password:
             password = secrets.token_urlsafe(27)
-            cfg["sunshine_password"] = password
-            save()
-            if not api("password", dict(newUsername=cfg["sunshine_user"], newPassword=password,
+            if sunshine_password is None:
+                cfg["sunshine_password"] = password
+                save()
+            if not api("password", dict(newUsername=username, newPassword=password,
                                         confirmNewPassword=password))["status"]:
                 raise RuntimeError("Check Sunshine credentials")
-        save()
-    session.auth = (cfg["sunshine_user"], cfg["sunshine_password"])
+        if sunshine_password is None:
+            save()
+    session.auth = (username, password)
     clients = api("clients/list")["named_certs"]
     if clients:
-        print("Existing Sunshine clients:", [item.get("name") for item in clients])
-        if auto:
-            raise RuntimeError("Sunshine already has clients. Use option 3.")
-        if input("Only continue for a different client. Continue? [y/N] ").lower() != "y":
+        # A previous Moonlight pairing can leave a named certificate behind even
+        # when this client cannot list the host any more. Keep those existing
+        # clients and let the fresh, PIN-authenticated request decide the pair.
+        # Ubuntu's Wizard path removes duplicate certificate records afterward.
+        print("Sunshine has saved clients; existing pairings will be preserved.")
+        if not auto and input("Only continue for a different client. Continue? [y/N] ").lower() != "y":
             return
     token = api("csrf-token")["csrf_token"]
     # Only approve a fresh request from this machine's Tailscale address.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.connect((cfg["tail_ip"], 47989))
+        sock.connect((target_ip or cfg["tail_ip"], 47989))
         local = sock.getsockname()[0]
     old = {x["id"] for x in api("pin")["pairings"]}
     pin = str(secrets.randbelow(9000) + 1000)
-    client = sp.Popen(moon("pair", "--pin", pin), stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    pair_command = [cfg["moonlight"], "pair", str(ipaddress.IPv4Address(target_ip or cfg["tail_ip"])),
+                    "--pin", pin]
+    client = sp.Popen(pair_command, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     try:
         for _ in range(20):
             time.sleep(.6)
@@ -280,11 +310,19 @@ def enroll(port, auto):
         if client.poll() is None:
             client.terminate()
             client.wait()
-    sp.run(moon("list"), check=True, timeout=25)
+    sp.run([cfg["moonlight"], "list", str(ipaddress.IPv4Address(target_ip or cfg["tail_ip"]))],
+           check=True, timeout=25)
 
 
-def install(prompt=input, trust=None):
-    """Stage the guest installer only on an explicitly selected fresh Linux VM."""
+def install(prompt=input, trust=None, target="windows11"):
+    """Stage a clean Windows install only on an explicitly selected fresh KVM guest."""
+    targets = {
+        "windows11": "Windows 11 Enterprise LTSC 2024 Evaluation",
+        "windows-server-2025": "Windows Server 2025 Datacenter Evaluation (Desktop Experience)",
+    }
+    if target not in targets:
+        raise ValueError("Choose Windows 11 or Windows Server 2025 for this installer.")
+    print(f"Target OS: {targets[target]}")
     host = str(ipaddress.IPv4Address(prompt("Fresh Linux guest IP: ").strip()))
     port = int(prompt("Direct SSH port: "))
     if not 1 <= port <= 65535:
@@ -296,9 +334,9 @@ def install(prompt=input, trust=None):
                    capture_output=True, timeout=30, check=False)
     stdout = probe.stdout.decode("utf-8", errors="replace")
     stderr = probe.stderr.decode("utf-8", errors="replace")
-    print(stdout, end="")
+    console_write(stdout)
     if stderr:
-        print(stderr, end="")
+        console_write(stderr)
     if probe.returncode:
         raise sp.CalledProcessError(probe.returncode, remote, output=stdout, stderr=stderr)
     values = dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
@@ -316,12 +354,12 @@ def install(prompt=input, trust=None):
     warning = f"ERASE {host}:{port}"
     if prompt(f"All data on this boot disk will be lost. Type {warning}: ") != warning:
         return
-    staged = sp.run(remote + ["bash -s -- --erase-linux"], input=(ROOT / "install.sh").read_bytes(),
+    staged = sp.run(remote + [f"bash -s -- --erase-linux {target}"], input=(ROOT / "install.sh").read_bytes(),
                     capture_output=True, timeout=3600, check=False)
     if staged.stdout:
-        print(staged.stdout.decode("utf-8", errors="replace"), end="")
+        console_write(staged.stdout.decode("utf-8", errors="replace"))
     if staged.stderr:
-        print(staged.stderr.decode("utf-8", errors="replace"), end="")
+        console_write(staged.stderr.decode("utf-8", errors="replace"))
     if staged.returncode:
         raise sp.CalledProcessError(staged.returncode, remote,
                                     output=staged.stdout, stderr=staged.stderr)
@@ -340,9 +378,13 @@ def install(prompt=input, trust=None):
                tail_ip="", sunshine_password="")
     save()
     print("Windows host key saved. The next boot will erase Linux.")
-    if prompt("Reboot into Windows Setup now? [y/N] ").lower() == "y":
+    if prompt(f"Reboot into {targets[target]} Setup now? [y/N] ").lower() == "y":
         sp.run(remote + ["systemctl reboot"], check=True)
-        print("Run Configure Windows after installation completes.")
+        if target == "windows-server-2025":
+            print("The same Windows gaming bootstrap will install NVIDIA, Tailscale, Sunshine, Moonlight and RDP.")
+            print("After setup completes, run Configure Windows (menu 2) for regional settings, storage, sign-in and pairing.")
+        else:
+            print("Run Configure Windows after installation completes.")
 
 
 if __name__ == "__main__":
@@ -351,11 +393,12 @@ if __name__ == "__main__":
     cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
-    actions = {"8": lambda: display(True), "7": display, "6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
+    actions = {"9": lambda: install(target="windows-server-2025"),
+               "8": lambda: display(True), "7": display, "6": install, "1": search, "2": setup, "3": pair, "4": lambda: sp.run(ssh()),
                "5": lambda: sp.run(moon("stream", "Desktop"))}
     while True:
         choice = "4" if sys.argv[1:] == ["ssh"] else input(
-            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  7 Check display  8 Check audio  0 Exit > ")
+            "\n1 Search KVM  2 Configure Windows  3 Pair  4 SSH  5 Desktop  6 Install Windows  7 Check display  8 Check audio  9 Install Windows Server 2025  0 Exit > ")
         if choice == "0":
             break
         try:
