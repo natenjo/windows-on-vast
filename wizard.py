@@ -1064,9 +1064,10 @@ $ts = 'C:\Program Files\Tailscale\tailscale.exe'
 $tailState = if ($services['Tailscale'] -eq 'Running' -and (Test-Path $ts)) {
     (& $ts status --json 2>$null | ConvertFrom-Json).BackendState
 }
+$tailIp = if ($tailState -eq 'Running') { (& $ts ip -4 2>$null | Select-Object -First 1) }
 $bootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
 $sunshineListening = [bool](Get-NetTCPConnection -LocalPort 47990 -State Listen -ErrorAction SilentlyContinue)
-@{bootTime=$bootTime; setup=$setup; services=$services; tailState=$tailState;
+@{bootTime=$bootTime; setup=$setup; services=$services; tailState=$tailState; tailIp=$tailIp;
   sunshineListening=$sunshineListening; disableCad=$policy} | ConvertTo-Json -Compress -Depth 6
 """
 
@@ -1105,6 +1106,19 @@ def probe_windows_boot(command):
     return health, "Windows SSH authenticated."
 
 
+def tailscale_route_ready(address, timeout=8):
+    """Return whether the local Tailscale client can reach a guest, or None if unavailable."""
+    executable = shutil.which("tailscale")
+    if not executable or not address:
+        return None
+    try:
+        result = sp.run([executable, "ping", "--c", "1", "--until-direct=false", str(address)],
+                        capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, sp.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def wait_for_windows_boot(job, minutes, *, previous_boot=None, requested_at=None, require_tailnet=False):
     """Check the Vast process and the authenticated Windows guest independently."""
     deadline = time.monotonic() + minutes * 60
@@ -1136,16 +1150,22 @@ def wait_for_windows_boot(job, minutes, *, previous_boot=None, requested_at=None
                     new_boot = newer_than_observed and recent_enough
                     tailscale = health.get("tailState") or services["Tailscale"]
                     sunshine_ready = services["SunshineService"] == "Running" and health["sunshineListening"]
+                    tailnet_path = (tailscale_route_ready(health.get("tailIp"))
+                                    if require_tailnet and tailscale == "Running" else None)
+                    tailnet_ready = (not require_tailnet or
+                                     (tailscale == "Running" and tailnet_path is not False))
                     sunshine = "listening" if sunshine_ready else f"service {services['SunshineService']}, Web UI unavailable"
                     details = (f"SSH authenticated. Windows boot {health['bootTime']}. "
                                f"Tailscale: {tailscale}. Sunshine: {sunshine}.")
+                    if require_tailnet and tailscale == "Running" and tailnet_path is False:
+                        details += " Waiting for the local Tailscale route to answer."
                     if pending:
                         details += " Waiting for the Windows NVIDIA reboot."
                     elif not new_boot:
                         details += " Waiting for a new Windows boot."
                     elif not setup.get("complete"):
                         details += " Windows setup is still running."
-                    elif sunshine_ready and services["Tailscale"] == "Running" and (not require_tailnet or tailscale == "Running"):
+                    elif sunshine_ready and services["Tailscale"] == "Running" and tailnet_ready:
                         progress(f"Vast: {provider}. {details}")
                         return health, direct_ssh_endpoint(item)
         message = f"Vast: {provider}. {details}"
@@ -1216,6 +1236,9 @@ def configure(job, health=None, endpoint=None):
     ip = wait_for(lambda: g.guest(ts + "ip -4"), 15)
     g.cfg["tail_ip"] = str(ipaddress.IPv4Address(ip))
     g.save()
+    if job["pair"]:
+        progress("Waiting for the local Tailscale route before Moonlight pairing.")
+        wait_for(lambda: tailscale_route_ready(g.cfg["tail_ip"]) is True, 60)
     tail_route = None
     tail_cli = shutil.which("tailscale")
     if tail_cli:
@@ -1228,8 +1251,19 @@ def configure(job, health=None, endpoint=None):
     pref.update(job["id"], tailscale_route=tail_route)
     save_host_observation(record_host_route, job.get("host_id"), job["id"], active_run, tail_route)
     if job["pair"]:
+        removed = g.deduplicate_sunshine_certificates()
+        if removed:
+            progress(f"Removed {removed} exact duplicate Sunshine client certificate(s) before pairing.")
         progress("Pairing the local Moonlight client with Sunshine.")
-        g.pair(auto=True)
+        pairing_error = None
+        try:
+            g.pair(auto=True)
+        except Exception as exc:
+            pairing_error = exc
+        removed_after = g.deduplicate_sunshine_certificates()
+        if pairing_error:
+            raise RuntimeError(f"Moonlight pairing failed ({type(pairing_error).__name__}).") from pairing_error
+        progress(f"Sunshine client certificates checked after pairing; removed {removed_after} exact duplicate(s).")
     job["windows_configured"] = True
     write(job_path, job)
     pref.update(job["id"], status="ready", finished=pref.now())

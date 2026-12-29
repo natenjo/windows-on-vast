@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -148,6 +149,85 @@ def guest(script, timeout=60):
     encoded = base64.b64encode(code.encode("utf-16le")).decode()
     return sp.check_output(ssh() + ["powershell -NoProfile -OutputFormat Text -EncodedCommand " + encoded],
                            text=True, timeout=timeout).strip()
+
+
+def deduplicate_sunshine_certificates():
+    """Remove only repeated Sunshine entries that contain the same client certificate."""
+    script = r"""
+$ErrorActionPreference='Stop'
+$path='C:\Program Files\Sunshine\config\sunshine_state.json'
+$state=Get-Content $path -Raw | ConvertFrom-Json
+$sha=[Security.Cryptography.SHA256]::Create()
+foreach($device in $state.root.named_devices){
+    if($device.uuid -and $device.cert){
+        $cert=([string]$device.cert -replace '\s','')
+        $bytes=[Text.Encoding]::UTF8.GetBytes($cert)
+        $hash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','')
+        Write-Output ('VAST_CLIENT_CERT='+$device.uuid+'|'+$hash)
+    }
+}
+"""
+    records = []
+    for line in guest(script, timeout=45).splitlines():
+        match = re.fullmatch(r"VAST_CLIENT_CERT=([0-9A-Fa-f-]{36})\|([0-9A-Fa-f]{64})", line.strip())
+        if match:
+            records.append((match.group(1), match.group(2).lower()))
+    duplicates = sunshine_duplicate_uuids(records)
+    if not duplicates:
+        return 0
+    if not cfg.get("sunshine_password"):
+        # A first-time automatic pairing creates and saves this password.
+        # The post-pairing pass can then safely remove exact duplicates.
+        return 0
+
+    username, password = cfg["sunshine_user"], cfg["sunshine_password"]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    command = ssh()
+    tunnel = sp.Popen(command[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes",
+                                     "-L", f"127.0.0.1:{port}:127.0.0.1:47990", command[-1]])
+    try:
+        for _ in range(60):
+            if tunnel.poll() is not None:
+                raise RuntimeError("SSH tunnel failed while checking Sunshine certificates")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(.25)
+        else:
+            raise TimeoutError("Sunshine SSH tunnel did not become ready")
+
+        session = requests.Session()
+        session.trust_env = False
+        session.verify = False
+        session.auth = (username, password)
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        base = f"https://127.0.0.1:{port}/api"
+        token = session.get(base + "/csrf-token", timeout=15).json()["csrf_token"]
+        for uuid in duplicates:
+            response = session.post(base + "/clients/unpair", json={"uuid": uuid},
+                                    headers={"X-CSRF-Token": token}, timeout=15)
+            response.raise_for_status()
+            if not response.json().get("status"):
+                raise RuntimeError("Sunshine did not remove a duplicate client certificate")
+    finally:
+        tunnel.terminate()
+        tunnel.wait(timeout=10)
+    return len(duplicates)
+
+
+def sunshine_duplicate_uuids(records):
+    """Return later UUIDs whose certificate fingerprint already appeared."""
+    first_by_certificate = set()
+    duplicates = []
+    for uuid, fingerprint in records:
+        if fingerprint in first_by_certificate:
+            duplicates.append(uuid)
+        else:
+            first_by_certificate.add(fingerprint)
+    return duplicates
 
 
 def display(audio=False):

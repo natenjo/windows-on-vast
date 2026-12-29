@@ -155,6 +155,18 @@ class BookingTests(unittest.TestCase):
 
 
 class WindowsRebootTests(unittest.TestCase):
+    def test_tailscale_path_probe_waits_for_a_real_reachable_route(self):
+        with patch.object(w.shutil, "which", return_value="tailscale"), \
+             patch.object(w.sp, "run", return_value=type("Result", (), {"returncode": 1})()) as run:
+            self.assertFalse(w.tailscale_route_ready("100.64.0.10"))
+            run.return_value.returncode = 0
+            self.assertTrue(w.tailscale_route_ready("100.64.0.10"))
+            self.assertEqual(run.call_args.args[0][-2:], ["--until-direct=false", "100.64.0.10"])
+
+    def test_sunshine_pair_cleanup_only_targets_exact_certificate_duplicates(self):
+        records = [("one", "a" * 64), ("other", "b" * 64), ("repeat", "a" * 64)]
+        self.assertEqual(w.g.sunshine_duplicate_uuids(records), ["repeat"])
+
     def test_waits_for_a_new_boot_and_streaming_services(self):
         old_boot = "2026-12-29T22:00:00+00:00"
         new_boot = "2026-12-29T22:15:00+00:00"
@@ -171,6 +183,7 @@ class WindowsRebootTests(unittest.TestCase):
         with patch.object(w, "vast", return_value={"instances": item}) as vast, \
              patch.object(w, "windows_connection", return_value=["ssh"]), \
              patch.object(w, "probe_windows_boot", side_effect=observations) as probe, \
+             patch.object(w, "tailscale_route_ready", return_value=True), \
              patch.object(w, "progress") as progress, patch.object(w.time, "sleep"):
             boot, endpoint = w.wait_for_windows_boot({"id": 8}, 1, previous_boot=old_boot, require_tailnet=True)
         self.assertEqual(boot["bootTime"], new_boot)
