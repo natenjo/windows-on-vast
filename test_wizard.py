@@ -154,6 +154,67 @@ class BookingTests(unittest.TestCase):
             self.assertIn(link, w.deployment_log_path(45).read_text(encoding="utf-8"))
 
 
+class WindowsRebootTests(unittest.TestCase):
+    def test_waits_for_a_new_boot_and_streaming_services(self):
+        old_boot = "2026-12-29T22:00:00+00:00"
+        new_boot = "2026-12-29T22:15:00+00:00"
+        services = {"sshd": "Running", "Tailscale": "Running", "SunshineService": "Running"}
+
+        def health(boot, *, pending=False, sunshine=True):
+            return dict(bootTime=boot, setup={"complete": True, "rebootFrom": boot if pending else None},
+                        services=services, tailState="Running", sunshineListening=sunshine), "SSH authenticated."
+
+        item = {"actual_status": "running", "public_ipaddr": "192.0.2.1",
+                "ports": {"22/tcp": [{"HostPort": "2222"}]}}
+        observations = [health(old_boot), health(new_boot, pending=True),
+                        health(new_boot, sunshine=False), health(new_boot)]
+        with patch.object(w, "vast", return_value={"instances": item}) as vast, \
+             patch.object(w, "windows_connection", return_value=["ssh"]), \
+             patch.object(w, "probe_windows_boot", side_effect=observations) as probe, \
+             patch.object(w, "progress") as progress, patch.object(w.time, "sleep"):
+            boot, endpoint = w.wait_for_windows_boot({"id": 8}, 1, previous_boot=old_boot, require_tailnet=True)
+        self.assertEqual(boot["bootTime"], new_boot)
+        self.assertEqual(endpoint, ("192.0.2.1", 2222))
+        self.assertEqual(probe.call_count, 4)
+        reports = [call.args[0] for call in progress.call_args_list]
+        self.assertIn("Waiting for a new Windows boot", reports[0])
+        self.assertIn("Waiting for the Windows NVIDIA reboot", reports[1])
+        self.assertIn("Web UI unavailable", reports[2])
+        self.assertTrue(all(call.args[0] == "GET" for call in vast.call_args_list))
+
+    def test_timeout_saves_the_last_console_checkpoint(self):
+        log = 'Computer is booting, SAC started and initialized.\n\x1b[2JBdsDxe: starting Boot0004 "Windows Boot Manager"\n'
+        with TemporaryDirectory() as folder, \
+             patch.multiple(w.g, ROOT=Path(folder), PRIVATE=Path(folder) / "private"), \
+             patch.object(w, "vast_console_log", return_value=log):
+            with self.assertRaisesRegex(w.WindowsBootTimeout, "UEFI started Windows Boot Manager"):
+                w.wait_for_windows_boot({"id": 8}, 0)
+            saved, = (w.g.PRIVATE / "logs").glob("windows-console-8-*.log")
+            self.assertNotIn("\x1b", saved.read_text(encoding="utf-8"))
+
+    def test_reboot_route_accepts_one_confirmed_request_for_the_displayed_instance(self):
+        with TemporaryDirectory() as folder, \
+             patch.multiple(w, job_path=Path(folder) / "job.json", active_instance=None,
+                            active_started=None, active_run=1,
+                            state={"stage": "error", "instance": 8, "windows_reboot": True}), \
+             patch.object(w.pref, "records", return_value=[]), \
+             patch.object(w, "progress"), patch.object(w.threading, "Thread") as thread:
+            w.write(w.job_path, {"id": 8, "windows_ssh": {"host": "192.0.2.1"}})
+            headers = {"Origin": w.root, "X-Wizard": w.token}
+            with w.app.test_client() as client:
+                def reboot(instance, confirmation):
+                    return client.post("/api/windows-reboot", base_url=w.root, headers=headers,
+                                       json={"id": instance, "confirmation": confirmation})
+
+                self.assertEqual(reboot(9, "REBOOT 9").status_code, 400)
+                self.assertEqual(reboot(8, "").status_code, 400)
+                thread.assert_not_called()
+                self.assertEqual(reboot(8, "REBOOT 8").status_code, 200)
+                self.assertEqual(reboot(8, "REBOOT 8").status_code, 400)
+                thread.assert_called_once()
+                self.assertTrue(w.read(w.job_path)["windows_reboot_requested_at"])
+
+
 class UbuntuInstallerTests(unittest.TestCase):
     def test_candidate_key_is_saved_only_for_the_expected_guest(self):
         scan = w.sp.CompletedProcess([], 0, b"[127.0.0.1]:2222 ssh-ed25519 test\n", b"")
