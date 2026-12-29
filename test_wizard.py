@@ -191,6 +191,8 @@ class WindowsRebootTests(unittest.TestCase):
                 w.wait_for_windows_boot({"id": 8}, 0)
             saved, = (w.g.PRIVATE / "logs").glob("windows-console-8-*.log")
             self.assertNotIn("\x1b", saved.read_text(encoding="utf-8"))
+            with patch.object(w, "vast_console_log", return_value=log + "Loading files...\n"):
+                self.assertIn("Windows boot loader reported loading files", w.save_windows_console(8))
 
     def test_reboot_route_accepts_one_confirmed_request_for_the_displayed_instance(self):
         with TemporaryDirectory() as folder, \

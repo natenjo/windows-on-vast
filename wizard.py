@@ -1386,8 +1386,13 @@ def save_windows_console(instance):
         saved = f"Vast console saved to {path.relative_to(g.ROOT).as_posix()}."
     except OSError:
         saved = "The Vast console could not be saved locally."
-    markers = {"starting Boot": "UEFI started a boot entry", "SAC started and initialized": "Windows serial console initialized",
-               "The computer is shutting down": "Windows reported shutdown", "Kernel panic": "Linux kernel panic"}
+    markers = {
+        "starting Boot": "UEFI started a boot entry",
+        "Loading files...": "Windows boot loader reported loading files",
+        "SAC started and initialized": "Windows serial console initialized",
+        "The computer is shutting down": "Windows reported shutdown",
+        "Kernel panic": "Linux kernel panic",
+    }
     last = max(markers, key=log.rfind)
     if log.rfind(last) == -1:
         return f"No recognized boot checkpoint in the Vast console tail. {saved}"
