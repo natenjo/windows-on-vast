@@ -527,7 +527,7 @@ def offer_comments_for(row):
         if not comment.get("source") and comment.get("offer_id") is not None:
             comment["source"] = "user-offer"
             changed = True
-        if str(comment.get("offer_id")) == str(row.get("id")):
+        if row.get("id") is not None and str(comment.get("offer_id")) == str(row["id"]):
             for key in ("machine_id", "host_id"):
                 if comment.get(key) is None and row.get(key) is not None:
                     comment[key] = row[key]
@@ -540,8 +540,13 @@ def offer_comments_for(row):
                 str(comment[key]) == str(row[key]))
 
     return [comment for comment in comments if
-            str(comment.get("offer_id")) == str(row.get("id")) or
+            (row.get("id") is not None and str(comment.get("offer_id")) == str(row["id"])) or
             same(comment, "machine_id") or same(comment, "host_id")]
+
+
+def rental_comment_scope(item, record):
+    return {"id": (record.get("hardware") or {}).get("offer_id") or item.get("offer_id"),
+            "machine_id": item.get("machine_id"), "host_id": item.get("host_id")}
 
 
 def save_offer_comment(row, text):
@@ -567,13 +572,13 @@ def save_offer_comment(row, text):
     return entry
 
 
-def save_previous_offer_comment(row, reference, text):
+def save_previous_offer_comment(row, reference, text, *, delete=False):
     """Edit one displayed machine/host comment without replacing its source data."""
     if not isinstance(reference, dict) or not reference.get("source"):
         raise ValueError("The previous comment reference is missing its source.")
     if not isinstance(text, str) or len(text) > 10000:
         raise ValueError("Previous comments must be text with at most 10,000 characters.")
-    identity_fields = ("offer_id", "machine_id", "host_id", "instance_id", "run")
+    identity_fields = ("offer_id", "machine_id", "host_id", "instance_id", "run", "observed_at", "updated_at")
     reference_fields = {key: reference[key] for key in identity_fields if reference.get(key) is not None}
     if not reference_fields:
         raise ValueError("The previous comment has no stable offer, machine, host or instance ID.")
@@ -587,7 +592,7 @@ def save_previous_offer_comment(row, reference, text):
         raise ValueError("That previous comment is missing or ambiguous. Search offers again.")
     entry = matching[0]
     belongs_to_offer = (
-        str(entry.get("offer_id")) == str(row.get("id")) or
+        (row.get("id") is not None and str(entry.get("offer_id")) == str(row["id"])) or
         (entry.get("machine_id") is not None and
          str(entry["machine_id"]) == str(row.get("machine_id"))) or
         (entry.get("host_id") is not None and
@@ -596,7 +601,9 @@ def save_previous_offer_comment(row, reference, text):
     if not belongs_to_offer:
         raise ValueError("That comment does not belong to this offer, machine or host.")
     now = pref.now()
-    if entry.get("source") == "user-offer":
+    if delete:
+        comments.remove(entry)
+    elif entry.get("source") == "user-offer":
         if text.strip():
             entry["comment"] = text.strip()
             entry["updated_at"] = now
@@ -2424,9 +2431,37 @@ def api(action):
                 return {"ok": True}
             if action == "instances":
                 history = {str(record["instance"]): record for record in pref.records()}
-                rows = [instance_summary(item, history.get(str(item.get("id")))) for item in list_instances()]
+                rows = []
+                for item in list_instances():
+                    record = history.get(str(item.get("id")), {})
+                    rows.append(instance_summary(item, record) | {
+                        "comment": record.get("comment", ""),
+                        "private_comments": offer_comments_for(rental_comment_scope(item, record)),
+                    })
                 rows.sort(key=lambda item: int(item.get("id") or 0), reverse=True)
                 return {"instances": rows}
+            if action in ("rental-comment", "edit-rental-related-comment"):
+                instance = int(data["id"])
+                item = next((row for row in list_instances() if str(row.get("id")) == str(instance)), None)
+                if item is None:
+                    raise ValueError("This rental is no longer available. Refresh current rentals.")
+                record = next((row for row in pref.records() if row["instance"] == instance), {})
+                comment = data.get("comment", "")
+                if not isinstance(comment, str) or len(comment) > 10000:
+                    raise ValueError("Comments must be text with at most 10,000 characters.")
+                if action == "rental-comment":
+                    if record:
+                        pref.update(instance, comment=comment)
+                    elif comment.strip():
+                        scope = rental_comment_scope(item, record)
+                        hardware = instance_summary(item)
+                        hardware["offer_id"] = scope["id"]
+                        pref.update(instance, started=pref.now(), status="rented",
+                                    hardware=hardware, comment=comment)
+                    return {"history": pref.records()}
+                scope = rental_comment_scope(item, record)
+                return {"private_comments": save_previous_offer_comment(
+                    scope, data.get("reference"), comment, delete=data.get("delete") is True)}
             if action == "ubuntu-tailscale":
                 return refresh_ubuntu_tailscale(int(data["id"]))
             if action == "ubuntu-pair":

@@ -109,6 +109,118 @@ async function refreshInstances(){
     $("error").textContent=error?.message||String(error);
   }finally{button.disabled=false;}
 }
+function rentalComments(rental){
+  const panel=document.createElement("section");
+  panel.className="comment-list";
+  const heading=document.createElement("h3");
+  heading.textContent="Private comments";
+  panel.append(heading);
+
+  function editor(label, value, save, shared=false){
+    const wrapper=document.createElement("section");
+    wrapper.className="comment-entry";
+    const header=document.createElement("div");
+    header.className="rental-comment-header";
+    const title=document.createElement("strong");
+    title.textContent=label;
+    const edit=document.createElement("button");
+    edit.type="button";
+    const remove=document.createElement("button");
+    remove.type="button";
+    remove.textContent="Delete";
+    header.append(title,edit,remove);
+    const body=document.createElement("p");
+    body.className="comment-body";
+
+    const form=document.createElement("div");
+    form.className="comment-editor";
+    form.hidden=true;
+    const input=document.createElement("textarea");
+    input.setAttribute("aria-label",label);
+    input.maxLength=10000;
+    const submit=document.createElement("button");
+    submit.type="button";
+    submit.textContent="Save comment";
+    const cancel=document.createElement("button");
+    cancel.type="button";
+    cancel.className="alt";
+    cancel.textContent="Cancel";
+    form.append(input,submit,cancel);
+
+    const status=document.createElement("small");
+    status.setAttribute("role","status");
+    function showComment(){
+      const exists=Boolean(value.trim());
+      body.textContent=exists ? value : "No rental comment yet.";
+      edit.textContent=exists ? "Edit" : "Add comment";
+      remove.hidden=!exists;
+      header.hidden=false;
+      body.hidden=false;
+      form.hidden=true;
+    }
+    edit.onclick=()=>{
+      input.value=value;
+      status.textContent="";
+      header.hidden=true;
+      body.hidden=true;
+      form.hidden=false;
+      input.focus();
+    };
+    cancel.onclick=()=>{showComment();edit.focus();};
+
+    async function persist(comment, deleted=false){
+      edit.disabled=remove.disabled=submit.disabled=cancel.disabled=true;
+      status.textContent="";
+      try{
+        await save(comment,deleted);
+        value=comment;
+        showComment();
+        status.textContent=deleted ? "Deleted" : "Saved";
+      }catch(error){
+        status.textContent=error.message||String(error);
+      }finally{
+        edit.disabled=remove.disabled=submit.disabled=cancel.disabled=false;
+      }
+    }
+    submit.onclick=()=>persist(input.value);
+    remove.onclick=()=>{
+      const warning=shared
+        ? "Delete this saved comment from every rental and offer where it appears?"
+        : "Delete this rental comment?";
+      if(confirm(warning)) persist("",true);
+    };
+    showComment();
+    wrapper.append(header,body,form,status);
+    return wrapper;
+  }
+
+  panel.append(editor("Rental comment",rental.comment||"",async comment=>{
+    const result=await api("rental-comment",{id:rental.id,comment});
+    entries=result.history||entries;
+    historyList(entries);
+  }));
+  const related=document.createElement("div");
+  related.className="comment-list";
+  function showRelated(comments){
+    related.replaceChildren();
+    for(const note of comments){
+      const ids=[["Machine",note.machine_id],["Host",note.host_id],["Offer",note.offer_id]]
+        .filter(([,id])=>id!=null).map(([name,id])=>name+" "+id);
+      const label=[(note.source||"Comment").replaceAll("-"," "),...ids].join(" · ");
+      const reference={source:note.source};
+      for(const field of ["offer_id","machine_id","host_id","instance_id","run","observed_at","updated_at"]){
+        if(note[field]!=null) reference[field]=note[field];
+      }
+      related.append(editor(label,note.manual_comment??note.comment??"",async (comment,deleted)=>{
+        const result=await api("edit-rental-related-comment",{id:rental.id,reference,comment,delete:deleted});
+        showRelated(result.private_comments||[]);
+      },true));
+    }
+  }
+  showRelated(rental.private_comments||[]);
+  panel.append(related);
+  return panel;
+}
 function renderInstances(list){
   const root=$("instanceRows"); root.replaceChildren();
   $("instanceStatus").textContent=list.length ? `${list.length} rented instance${list.length===1?"":"s"} · prices are current API values` : "No rented instances found.";
@@ -151,6 +263,7 @@ function renderInstances(list){
       sshRow.append(command,copy);
       card.append(sshRow);
     }
+    card.append(rentalComments(item));
     const actions=document.createElement("div");actions.className="instance-actions";
     const image=String(item.image_uuid||item.image_name||"").toLowerCase();
     const isKvm=image.includes("vastai/kvm")||/(^|\/)kvm(?:[:/@]|$)/.test(image);
