@@ -163,9 +163,12 @@ class WindowsRebootTests(unittest.TestCase):
             self.assertTrue(w.tailscale_route_ready("100.64.0.10"))
             self.assertEqual(run.call_args.args[0][-2:], ["--until-direct=false", "100.64.0.10"])
 
-    def test_sunshine_pair_cleanup_only_targets_exact_certificate_duplicates(self):
-        records = [("one", "a" * 64), ("other", "b" * 64), ("repeat", "a" * 64)]
-        self.assertEqual(w.g.sunshine_duplicate_uuids(records), ["repeat"])
+    def test_sunshine_pair_cleanup_removes_whole_conflicting_cert_groups(self):
+        records = [("one", "a" * 64), ("other", "b" * 64),
+                   ("repeat", "a" * 64), ("third", "c" * 64),
+                   ("repeat-again", "a" * 64)]
+        self.assertEqual(w.g.sunshine_duplicate_uuids(records),
+                         ["one", "repeat", "repeat-again"])
 
     def test_waits_for_a_new_boot_and_streaming_services(self):
         old_boot = "2026-12-29T22:00:00+00:00"

@@ -219,15 +219,17 @@ foreach($device in $state.root.named_devices){
 
 
 def sunshine_duplicate_uuids(records):
-    """Return later UUIDs whose certificate fingerprint already appeared."""
-    first_by_certificate = set()
-    duplicates = []
+    """Return every UUID in a repeated certificate group, preserving unique clients.
+
+    Sunshine 2026.914 can retain a stale identity when a client re-pairs. Leaving
+    the first record behind is not enough: Sunshine may still reject that client
+    after it accepts the PIN. Clear the complete conflicting identity group before
+    pairing, while preserving all unrelated client certificates.
+    """
+    by_certificate = {}
     for uuid, fingerprint in records:
-        if fingerprint in first_by_certificate:
-            duplicates.append(uuid)
-        else:
-            first_by_certificate.add(fingerprint)
-    return duplicates
+        by_certificate.setdefault(fingerprint, []).append(uuid)
+    return [uuid for uuids in by_certificate.values() if len(uuids) > 1 for uuid in uuids]
 
 
 def display(audio=False):
