@@ -109,6 +109,11 @@ async function refreshInstances(){
     $("error").textContent=error?.message||String(error);
   }finally{button.disabled=false;}
 }
+function confirmCommentDeletion(shared){
+  return confirm(shared
+    ? "Delete this comment everywhere it appears in the Wizard?"
+    : "Delete this comment?");
+}
 function rentalComments(rental){
   const panel=document.createElement("section");
   panel.className="comment-list";
@@ -184,10 +189,7 @@ function rentalComments(rental){
     }
     submit.onclick=()=>persist(input.value);
     remove.onclick=()=>{
-      const warning=shared
-        ? "Delete this saved comment from every rental and offer where it appears?"
-        : "Delete this rental comment?";
-      if(confirm(warning)) persist("",true);
+      if(confirmCommentDeletion(shared)) persist("",true);
     };
     showComment();
     wrapper.append(header,body,form,status);
@@ -365,7 +367,7 @@ function render(){
       const scope=source==="linux-preflight" ? `Host ${h.host_id} · Linux preflight${when}` :
         source==="user-offer" ? `Offer ${h.offer_id}` : `${sourceLabel}${ids.length?` · ${ids.join(" · ")}`:""}${when}`;
       const reference={source};
-      for(const field of ["offer_id","machine_id","host_id","instance_id","run"]){
+      for(const field of ["offer_id","machine_id","host_id","instance_id","run","observed_at","updated_at"]){
         if(h[field]!=null) reference[field]=h[field];
       }
       return {kind:"offer",scope,reference,comment:h.manual_comment??h.comment??""};
@@ -446,6 +448,34 @@ function render(){
           };
           edit.append(editSummary,editInput,savePrevious); item.append(edit);
         }
+        const remove=document.createElement("button");
+        remove.type="button";
+        remove.className="alt comment-delete";
+        remove.textContent="Delete this comment";
+        remove.onclick=async()=>{
+          if(!confirmCommentDeletion(true)) return;
+          remove.disabled=true;
+          try{
+            if(previous.kind==="history"){
+              const result=await api("comment",{instance:previous.instance,comment:""});
+              if(!result.history) throw new Error("The Wizard is busy. Try again after deployment.");
+              entries=result.history;
+              historyList(entries);
+            }else{
+              const result=await api("edit-previous-comment",{id:o.id,revision,reference:previous.reference,delete:true});
+              for(const offer of offers){
+                offer.private_comments=(offer.private_comments||[]).filter(comment=>
+                  !Object.entries(previous.reference).every(([key,value])=>String(comment[key])===String(value)));
+              }
+              o.private_comments=result.private_comments||[];
+            }
+            render();
+            await refreshInstances();
+          }catch(error){
+            $("error").textContent=error?.message||String(error);
+          }finally{remove.disabled=false;}
+        };
+        item.append(remove);
         commentList.append(item);
       }
       note.append(commentList);

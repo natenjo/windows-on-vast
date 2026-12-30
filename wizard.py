@@ -2516,7 +2516,7 @@ def api(action):
                 if not row:
                     raise ValueError("This offer is no longer in the current search.")
                 row["private_comments"] = save_previous_offer_comment(
-                    row, data.get("reference"), data.get("comment", ""))
+                    row, data.get("reference"), data.get("comment", ""), delete=data.get("delete") is True)
                 return {"ok": True, "private_comments": row["private_comments"]}
             if state["stage"] in ("verify", "working", "cpu-review"):
                 return state
