@@ -92,6 +92,12 @@ fieldset{border:0;padding:4px 0;margin:0}fieldset:disabled{opacity:.5}
 <section id="progress" hidden>
 <h2>Deployment</h2><p id="message"></p><p id="stepSince" class="step-since"></p><p id="statusUpdated" class="step-since" aria-live="polite">Waiting for the first status response from the Wizard server…</p><ol id="events" class="events"></ol>
 <a id="login" target="_blank" rel="noopener noreferrer" hidden>Sign in to Tailscale</a><button type="button" class="alt" id="checkTailscale" hidden>Check Tailscale sign-in</button><button type="button" class="alt" id="pairMoonlight" hidden>Pair Moonlight</button>
+<div id="cpuReview" hidden>
+<p id="cpuDeadline"></p>
+<button type="button" id="cpuContinue">Continue with this CPU count</button>
+<button type="button" class="alt" id="cpuDelete">Delete this rental now</button>
+<p id="cpuReviewError" role="alert"></p>
+</div>
 <button type="button" class="alt" id="rebootWindows" hidden>Restart Windows instance through Vast</button>
 <div id="cleanup" hidden><p>Deleting permanently destroys this instance and its disk. This cannot be undone.</p><label>Type <strong id="deletePhrase"></strong> to confirm<input id="deleteConfirm" autocomplete="off"></label><button id="deleteInstance">Permanently delete instance</button></div><button id="restartSearch" class="alt" hidden>Return to setup and offer search</button>
 </section>

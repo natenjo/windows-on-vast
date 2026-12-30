@@ -434,8 +434,28 @@ async function poll(){
     $("deletePhrase").textContent = "DELETE " + s.instance;
     $("deleteInstance").textContent = "Permanently delete instance " + s.instance;
   }
-  if(s.stage === "working") setTimeout(poll, 2500);
+  $("cpuReview").hidden = s.stage !== "cpu-review";
+  if (s.stage === "cpu-review") {
+    $("cpuReview").dataset.instance = s.instance;
+    $("cpuDeadline").textContent = "Without a decision, the Wizard will delete this rental at " +
+      new Date(s.cpu_deadline).toLocaleString() + ".";
+  }
+  if (["working", "cpu-review"].includes(s.stage)) setTimeout(poll, 2500);
 }
+async function submitCpuDecision(decision) {
+  $("cpuContinue").disabled = $("cpuDelete").disabled = true;
+  $("cpuReviewError").textContent = "";
+  try {
+    await api("cpu-decision", {id: $("cpuReview").dataset.instance, decision});
+  } catch (error) {
+    $("cpuReviewError").textContent = error.message || String(error);
+  } finally {
+    $("cpuContinue").disabled = $("cpuDelete").disabled = false;
+  }
+}
+$("cpuContinue").onclick = () => submitCpuDecision("continue");
+$("cpuDelete").onclick = () => submitCpuDecision("delete");
+
 const rebootWindowsButton=$("rebootWindows");
 rebootWindowsButton.onclick=async()=>{
   const instance=rebootWindowsButton.dataset.instance;

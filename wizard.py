@@ -186,6 +186,13 @@ def init():
             state = {"stage": "working", "message": "Resuming Windows reboot checks.", "since": pref.now(),
                      "events": record.get("events", []), "instance": instance}
             threading.Thread(target=monitor_windows_reboot, args=(job,), daemon=True).start()
+        elif record and record.get("status") == "booked" and job.get("cpu_review") and not job.get("windows_ssh"):
+            active_instance = int(instance)
+            active_started = record.get("run_started") or record["started"]
+            active_run = int(record.get("run_number", 1))
+            state = {"stage": "working", "message": "Resuming CPU review.", "events": record.get("events", []),
+                     "instance": instance}
+            threading.Thread(target=deploy, args=(job,), daemon=True).start()
         elif record and record.get("status") == "error":
             events = record.get("events", [])
             last = events[-1] if events else {}
@@ -811,7 +818,7 @@ def find_guest(job, *, previous_boot_key=None, report=None, verify=None):
     return host, port, path, fingerprint, udp_host_port
 
 
-def auto_destroy_unsuitable_cpu_instance(job, topology):
+def auto_destroy_unsuitable_cpu_instance(job, topology, reason=None):
     """Permanently remove a guest with an unusable many-socket CPU presentation."""
     global active_instance, state
     instance = int(job["id"])
@@ -828,13 +835,11 @@ def auto_destroy_unsuitable_cpu_instance(job, topology):
             int(current["host_id"]) != int(job["host_id"])):
         raise RuntimeError("The instance host ID changed; no automatic deletion was sent.")
 
-    sockets = int(topology["sockets"])
-    cores = int(topology["cores_per_socket"])
-    message = (
-        f"Unsafe CPU layout ({sockets} sockets × {cores} core per socket); "
-        f"automatically deleting instance {instance} as configured."
-    )
-    progress(message)
+    if reason:
+        progress(f"Deleting instance {instance}. {reason}")
+    else:
+        progress(f"Unsafe CPU layout ({topology['sockets']} sockets × "
+                 f"{topology['cores_per_socket']} core per socket); automatically deleting instance {instance}.")
     result = vast("DELETE", f"instances/{instance}/")
     if not result.get("success"):
         raise RuntimeError(
@@ -844,13 +849,14 @@ def auto_destroy_unsuitable_cpu_instance(job, topology):
 
     finished = pref.now()
     event = {"time": finished, "stage": "destroyed",
-             "message": f"Instance {instance} was automatically deleted because its CPU layout was unsuitable."}
+             "message": (f"Instance {instance} was deleted. {reason}" if reason else
+                         f"Instance {instance} was automatically deleted because its CPU layout was unsuitable.")}
     record = next((entry for entry in pref.records()
                    if int(entry.get("instance", -1)) == instance), None)
     events = [*((record or {}).get("events", [])), event]
     if record:
         pref.update(instance, status="destroyed", finished=finished, events=events,
-                    cpu_topology_unsuitable=True)
+                    cpu_topology_unsuitable=reason is None)
         append_deployment_log(instance, record.get("run_started") or record.get("started") or finished,
                               event, record.get("run_number", 1))
     state = {"stage": "destroyed", "message": event["message"], "since": finished,
@@ -1218,6 +1224,8 @@ def configure(job, health=None, endpoint=None):
     pref.apply()
     cpu = json.loads(g.guest("Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfProcessors,NumberOfLogicalProcessors,TotalPhysicalMemory | ConvertTo-Json -Compress"))
     pref.update(job["id"], windows=cpu)
+    if not review_cpu_count(job, cpu["NumberOfLogicalProcessors"], "Windows"):
+        return
     progress("Checking the virtual monitor and audio output.")
     g.display()
     g.display(True)
@@ -1957,11 +1965,63 @@ def error_details(error):
     return str(error)
 
 
+def review_cpu_count(job, count, guest_os):
+    advertised = job.get("vcpus")
+    if advertised is None or count == round(float(advertised)):
+        return True
+    previous = job.get("cpu_review", {})
+    if previous.get("count") == count and previous.get("advertised") == advertised:
+        if previous.get("decision") == "continue":
+            return True
+    else:
+        warning = (f"CPU difference: Vast advertised {float(advertised):g} effective vCPUs; "
+                   f"the {guest_os} guest sees {count}.")
+        job["cpu_review"] = dict(deadline=time.time() + 1800, warning=warning,
+                                 count=count, advertised=advertised)
+        write(job_path, job)
+    return resolve_cpu_mismatch(job)
+
+
+def resolve_cpu_mismatch(job):
+    pending = job["cpu_review"]
+    deadline = pending["deadline"]
+    warning = pending["warning"]
+    progress(warning + " Choose whether to continue or delete the rental.", "cpu-review",
+             cpu_deadline=datetime.fromtimestamp(deadline, timezone.utc).isoformat())
+    while True:
+        with lock:
+            pending = read(job_path)["cpu_review"]
+            decision = pending.get("decision")
+            if decision or time.time() >= deadline:
+                if decision == "continue":
+                    job["cpu_review"] = pending
+                    progress("CPU difference accepted. Continuing deployment.")
+                    return True
+                reason = "Deletion requested." if decision == "delete" else "No decision within 30 minutes."
+                data = read(offer_comments_path)
+                entries = data.setdefault("comments", [])
+                instance = int(job["id"])
+                if not any(item.get("source") == "cpu-mismatch" and
+                           item.get("instance_id") == instance for item in entries):
+                    entries.append(dict(source="cpu-mismatch", instance_id=instance,
+                                        machine_id=job.get("machine"), host_id=job.get("host_id"),
+                                        offer_id=job.get("offer_id"), updated_at=pref.now(),
+                                        comment=f"{warning} Instance {instance}. {reason}"))
+                    write(offer_comments_path, data)
+                break
+        time.sleep(1)
+    auto_destroy_unsuitable_cpu_instance(job, None, reason)
+    return False
+
+
 def deploy(job):
     try:
         target_os = job.get("os_target") or g.cfg.get("deployment_os", "windows11")
         if target_os not in ("windows11", "windows-server-2025", "ubuntu-26.10"):
             raise ValueError("Unsupported deployment operating system.")
+        if job.get("cpu_review") and job["cpu_review"].get("decision") != "continue":
+            if not resolve_cpu_mismatch(job):
+                return
         network_mode = ubuntu_network_mode(job) if target_os == "ubuntu-26.10" else "tailscale"
         progress(f"Waiting for instance {job['id']} and SSH.")
         host, port, path, fingerprint, udp_host_port = wait_for(lambda: find_guest(job), 20)
@@ -2001,13 +2061,13 @@ def deploy(job):
                 pref.update(job["id"], cpu_topology_unsuitable=True)
                 auto_destroy_unsuitable_cpu_instance(job, topology)
                 return
-            advertised = job.get("vcpus")
-            if advertised is not None and count < int(round(float(advertised))):
-                raise ValueError(f"Linux exposes {count} vCPUs, but Vast advertises {advertised:g}; Windows installation stopped before disk changes.")
         elif target_os == "windows-server-2025":
             pref.update(job["id"], server2025_cpu_topology_accepted=True)
         else:
             pref.update(job["id"], ubuntu_cpu_topology_accepted=True)
+
+        if not review_cpu_count(job, count, "Linux"):
+            return
 
         if network_mode == "tailscale":
             progress("Checking outbound UDP and Vast's UDP 41641 mapping from Linux.")
@@ -2142,7 +2202,7 @@ def deploy(job):
 
 def rent(data):
     global active_instance, active_started, active_run, state
-    if state.get("stage") in ("working", "verify"):
+    if state.get("stage") in ("working", "verify", "cpu-review"):
         raise ValueError("A deployment is already running. Wait for it to finish first.")
     if data.get("revision") != revision:
         raise ValueError("Search again before booking.")
@@ -2266,7 +2326,7 @@ def prepare_storage(data):
 def reuse_instance(data):
     global active_instance, active_started, state
     instance = int(data.get("id", 0))
-    if state.get("stage") in ("working", "verify"):
+    if state.get("stage") in ("working", "verify", "cpu-review"):
         raise ValueError("A deployment is already running. Wait for it to finish first.")
     if data.get("confirmation") != f"DEPLOY {instance}":
         raise ValueError(f"Type DEPLOY {instance} to confirm this existing rental.")
@@ -2319,7 +2379,7 @@ def destroy_instance(action, data):
         phrase = f"DESTROY {instance}"
     if data.get("confirmation") != phrase:
         raise ValueError(f"Type {phrase} to permanently destroy this instance.")
-    if active_instance == instance and state.get("stage") in ("working", "verify"):
+    if active_instance == instance and state.get("stage") in ("working", "verify", "cpu-review"):
         raise ValueError("Wait for this deployment to finish before destroying its instance.")
     current = next((item for item in list_instances() if int(item.get("id", -1)) == instance), None)
     if not current:
@@ -2350,6 +2410,18 @@ def api(action):
         return state
     with lock:
         try:
+            if action == "cpu-decision":
+                job = read(job_path)
+                pending = job.get("cpu_review", {})
+                if (state.get("stage") != "cpu-review" or int(data["id"]) != active_instance or
+                        job.get("id") != active_instance or pending.get("decision") or
+                        time.time() >= pending.get("deadline", 0)):
+                    raise ValueError("This CPU review has already ended.")
+                if data.get("decision") not in ("continue", "delete"):
+                    raise ValueError("Choose continue or delete.")
+                pending["decision"] = data["decision"]
+                write(job_path, job)
+                return {"ok": True}
             if action == "instances":
                 history = {str(record["instance"]): record for record in pref.records()}
                 rows = [instance_summary(item, history.get(str(item.get("id")))) for item in list_instances()]
@@ -2411,7 +2483,7 @@ def api(action):
                 row["private_comments"] = save_previous_offer_comment(
                     row, data.get("reference"), data.get("comment", ""))
                 return {"ok": True, "private_comments": row["private_comments"]}
-            if state["stage"] in ("verify", "working"):
+            if state["stage"] in ("verify", "working", "cpu-review"):
                 return state
             if action == "comment":
                 comment = data.get("comment", "")
